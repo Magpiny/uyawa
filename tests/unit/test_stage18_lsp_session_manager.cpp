@@ -42,6 +42,9 @@ TEST_CASE("detect_lsp_language_id maps C++, Rust, Python, Go, and TS extensions"
 
 TEST_CASE("LspSessionManager drives live clangd diagnostics when clangd is installed",
           "[stage18][lsp][clangd]") {
+#ifdef _WIN32
+    SKIP("Skipping live clangd integration test on Windows runners without vcvarsall SDK env.");
+#endif
     if (!uyawa::lsp::find_executable_on_path("clangd").has_value()) {
         SKIP("clangd not found on PATH; skipping live clangd integration test.");
     }
@@ -75,7 +78,7 @@ TEST_CASE("LspSessionManager drives live clangd diagnostics when clangd is insta
     CHECK(got_non_empty_diag.load());
     const auto diags = mgr.DiagnosticsForFile(cpp_file);
     REQUIRE_FALSE(diags.empty());
-    CHECK(diags[0].m_severity == uyawa::lsp::DiagnosticSeverity::ERROR);
+    CHECK(diags[0].m_severity == uyawa::lsp::DiagnosticSeverity::ERR);
     mgr.ShutdownAll();
     std::filesystem::remove_all(root, ec);
 }

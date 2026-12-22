@@ -11,10 +11,10 @@
 
 #include <wx/image.h>
 
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <print>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -88,13 +88,13 @@ bool UyawaApp::OnInit() {
 
     const auto cli = uyawa::platform::parse_cli_args(arg_views);
     if (cli.m_show_version) {
-        std::println("uyawa 1.0.0 (ISO C++23 · MDL v2.0 · wxWidgets 3.4)");
+        std::puts("uyawa 1.0.0 (ISO C++23 · MDL v2.0 · wxWidgets 3.4)");
         m_exit_immediately = true;
         return true;
     }
 
     if (cli.m_show_help) {
-        std::println(
+        std::puts(
             "Usage: uyawa [options] [file[:line[:col]] ...]\n"
             "  --software       Force SIMD CPU compositor\n"
             "  --new-window     Open a new workspace window\n"

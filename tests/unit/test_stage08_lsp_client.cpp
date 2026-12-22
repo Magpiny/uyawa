@@ -56,7 +56,7 @@ TEST_CASE("DiagnosticsStore merges Tree-sitter and LSP diagnostics independently
     store.ReplaceForSource(uri, uyawa::lsp::DiagnosticSource::TREE_SITTER,
                            {uyawa::lsp::UnifiedDiagnostic{
                                uyawa::core::Utf16Point{1U, 0U}, uyawa::core::Utf16Point{1U, 5U},
-                               uyawa::lsp::DiagnosticSeverity::ERROR,
+                               uyawa::lsp::DiagnosticSeverity::ERR,
                                uyawa::lsp::DiagnosticSource::TREE_SITTER, "Syntax err", ""}});
 
     store.ReplaceForSource(uri, uyawa::lsp::DiagnosticSource::LSP,

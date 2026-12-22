@@ -23,14 +23,14 @@
 
 namespace uyawa::lsp {
 
-enum class DiagnosticSeverity : std::uint8_t { ERROR = 1, WARNING = 2, INFORMATION = 3, HINT = 4 };
+enum class DiagnosticSeverity : std::uint8_t { ERR = 1, WARNING = 2, INFORMATION = 3, HINT = 4 };
 
 enum class DiagnosticSource : std::uint8_t { TREE_SITTER, LSP };
 
 struct UnifiedDiagnostic {
     uyawa::core::Utf16Point m_start;
     uyawa::core::Utf16Point m_end;
-    DiagnosticSeverity m_severity{DiagnosticSeverity::ERROR};
+    DiagnosticSeverity m_severity{DiagnosticSeverity::ERR};
     DiagnosticSource m_source{DiagnosticSource::LSP};
     std::string m_message;
     std::string m_code;

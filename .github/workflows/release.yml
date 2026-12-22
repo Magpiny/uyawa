@@ -51,7 +51,7 @@ jobs:
           chown -R builder:builder /tmp/pkgbuild
           su - builder -c "cd /tmp/pkgbuild && makepkg -f --noconfirm"
           mkdir -p dist
-          cp /tmp/pkgbuild/uyawa-*.pkg.tar.zst "dist/uyawa-${UYAWA_VERSION}-linux-x86_64.pkg.tar.zst"
+          cp "/tmp/pkgbuild/uyawa-${UYAWA_VERSION}-"*.pkg.tar.zst "dist/uyawa-${UYAWA_VERSION}-linux-x86_64.pkg.tar.zst"
           cp /tmp/pkgbuild/PKGBUILD dist/PKGBUILD
       - uses: actions/upload-artifact@v4
         with:
@@ -99,6 +99,7 @@ jobs:
     env:
       UYAWA_VERSION: ${{ needs.version.outputs.version }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - arch: x64

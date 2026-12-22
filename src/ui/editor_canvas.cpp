@@ -647,7 +647,7 @@ void EditorCanvas::SetLspDiagnostics(std::vector<uyawa::lsp::UnifiedDiagnostic> 
     std::uint32_t warns = 0U;
     std::uint32_t infos = 0U;
     for (const auto &d : m_lsp_diagnostics) {
-        if (d.m_severity == uyawa::lsp::DiagnosticSeverity::ERROR) {
+        if (d.m_severity == uyawa::lsp::DiagnosticSeverity::ERR) {
             ++errs;
         } else if (d.m_severity == uyawa::lsp::DiagnosticSeverity::WARNING) {
             ++warns;
@@ -1497,7 +1497,7 @@ void EditorCanvas::BuildFrameCommands(uyawa::render::ViewportSize vp) {
                 for (const auto &d : m_lsp_diagnostics) {
                     if (row >= d.m_start.m_row && row <= d.m_end.m_row) {
                         const std::uint8_t s =
-                            (d.m_severity == uyawa::lsp::DiagnosticSeverity::ERROR)     ? 1U
+                            (d.m_severity == uyawa::lsp::DiagnosticSeverity::ERR)       ? 1U
                             : (d.m_severity == uyawa::lsp::DiagnosticSeverity::WARNING) ? 2U
                                                                                         : 3U;
                         if (worst == 0U || s < worst) {
@@ -1626,7 +1626,7 @@ void EditorCanvas::BuildFrameCommands(uyawa::render::ViewportSize vp) {
         if (!m_lsp_diagnostics.empty()) {
             const float squiggle_y = row_y + line_h - 3.0F;
             for (const auto &d : m_lsp_diagnostics) {
-                if (d.m_severity != uyawa::lsp::DiagnosticSeverity::ERROR &&
+                if (d.m_severity != uyawa::lsp::DiagnosticSeverity::ERR &&
                     d.m_severity != uyawa::lsp::DiagnosticSeverity::WARNING) {
                     continue;
                 }
@@ -1649,7 +1649,7 @@ void EditorCanvas::BuildFrameCommands(uyawa::render::ViewportSize vp) {
                     continue;
                 }
                 const std::uint32_t rgb =
-                    (d.m_severity == uyawa::lsp::DiagnosticSeverity::ERROR) ? theme.m_status.m_error
+                    (d.m_severity == uyawa::lsp::DiagnosticSeverity::ERR) ? theme.m_status.m_error
                     : (d.m_severity == uyawa::lsp::DiagnosticSeverity::WARNING)
                         ? theme.m_status.m_warning
                         : theme.m_status.m_info;
@@ -1674,7 +1674,7 @@ void EditorCanvas::BuildFrameCommands(uyawa::render::ViewportSize vp) {
                 if (row >= d.m_start.m_row && row <= d.m_end.m_row) {
                     ++row_diag_count;
                     const std::uint8_t rank =
-                        (d.m_severity == uyawa::lsp::DiagnosticSeverity::ERROR)     ? 1U
+                        (d.m_severity == uyawa::lsp::DiagnosticSeverity::ERR)       ? 1U
                         : (d.m_severity == uyawa::lsp::DiagnosticSeverity::WARNING) ? 2U
                                                                                     : 3U;
                     if (rank < best_rank) {
