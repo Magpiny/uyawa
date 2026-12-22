@@ -42,14 +42,14 @@ jobs:
   linux-clang:
     name: Linux x64 — Clang (Hardened Release)
     runs-on: ubuntu-24.04
+    container:
+      image: archlinux:base-devel
     steps:
       - uses: actions/checkout@v4
       - name: Install Clang & Dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build clang g++-14 pkg-config python3-pip \
-            libfreetype-dev libharfbuzz-dev libgl-dev libegl-dev fonts-dejavu-core
-          python3 -m pip install --break-system-packages "cmake>=4.2"
+          pacman -Syu --noconfirm clang cmake ninja pkgconf git \
+            freetype2 harfbuzz libglvnd tree-sitter ttf-dejavu
       - name: Build & Test (Clang Hardened Release)
         run: |
           cmake -S . -B build/linux-clang-release -G Ninja \
