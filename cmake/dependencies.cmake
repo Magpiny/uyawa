@@ -82,6 +82,7 @@ function(uyawa_setup_text_libs)
             GIT_TAG        10.2.0
             GIT_SHALLOW    TRUE
             SOURCE_DIR     ${CMAKE_SOURCE_DIR}/libs/harfbuzz
+            SYSTEM
         )
         FetchContent_MakeAvailable(harfbuzz)
         add_library(uyawa::harfbuzz ALIAS harfbuzz)
@@ -110,6 +111,7 @@ function(uyawa_setup_wxwidgets)
         GIT_TAG        v3.4.0
         GIT_SHALLOW    TRUE
         SOURCE_DIR     ${CMAKE_SOURCE_DIR}/libs/wxwidgets
+        SYSTEM
     )
     FetchContent_MakeAvailable(wxWidgets)
     set(UYAWA_WX_LIBS wx::core wx::base wx::aui wx::gl wx::webview PARENT_SCOPE)

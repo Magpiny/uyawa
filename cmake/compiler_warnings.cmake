@@ -8,6 +8,12 @@
 # /////////////////////////////////////////////////////////////////////////////
 
 function(uyawa_set_strict_warnings target_name)
+    if(WIN32)
+        target_compile_definitions(${target_name} PRIVATE
+            NOMINMAX
+            _CRT_SECURE_NO_WARNINGS
+        )
+    endif()
     if(MSVC)
         target_compile_options(${target_name} PRIVATE
             /W4
