@@ -1,0 +1,9 @@
+{
+  "id": "dev.magpiny.uyawa.uuid_timestamp",
+  "name": "UUID v4 & ISO-8601 Timestamp",
+  "version": "1.0.0",
+  "description": "Generates RFC-4122 UUID v4 identifiers and UTC ISO-8601 timestamps on demand.",
+  "kind": "native",
+  "entry": "libuyawa_plugin_uuid_timestamp.so",
+  "capabilities": ["register_command"]
+}

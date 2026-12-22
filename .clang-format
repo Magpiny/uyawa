@@ -1,0 +1,13 @@
+# .clang-format — Magpiny C++23 (MCG v1.0)
+BasedOnStyle:                        Google
+IndentWidth:                         4
+UseTab:                              Never
+ColumnLimit:                         100
+Standard:                            c++23
+BreakBeforeBraces:                   Attach
+PointerAlignment:                    Right
+SortIncludes:                        CaseInsensitive
+IncludeBlocks:                       Regroup
+AllowShortFunctionsOnASingleLine:    Inline
+AllowShortIfStatementsOnASingleLine: Never
+SpaceAfterTemplateKeyword:           false

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.magpiny.uyawa</id>
+  <name>Uyawa</name>
+  <summary>Blazing-fast, low-memory C++23 GPU/CPU code editor</summary>
+  <metadata_license>Apache-2.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <description>
+    <p>
+      Uyawa is a native ISO C++23 code editor featuring a cache-aligned B-Tree SumTree
+      text buffer, HarfBuzz/FreeType master glyph atlas, hardware GPU rendering with a
+      pixel-identical SIMD CPU compositor for legacy hardware, dynamic wxAUI docking,
+      Tree-sitter incremental parsing, and a built-in async LSP 3.17 client.
+    </p>
+  </description>
+  <launchable type="desktop-id">dev.magpiny.uyawa.desktop</launchable>
+  <releases>
+    <release version="1.0.0" date="2026-12-21"/>
+  </releases>
+</component>

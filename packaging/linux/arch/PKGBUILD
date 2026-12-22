@@ -1,0 +1,31 @@
+# Maintainer: Wanjare (Magpiny) <wanjare@magpiny.dev>
+pkgname=uyawa
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Fast, lightweight native C++23 text and code editor for GPU and legacy CPU"
+arch=('x86_64' 'aarch64')
+url="https://github.com/Magpiny/uyawa"
+license=('Apache-2.0')
+depends=('wxwidgets-gtk3' 'gtk3' 'webkit2gtk-4.1' 'freetype2' 'harfbuzz' 'tree-sitter' 'libglvnd')
+makedepends=('cmake' 'ninja' 'gcc' 'pkgconf')
+optdepends=(
+  'clang: clangd LSP intelligence for C/C++'
+  'rust-analyzer: LSP intelligence for Rust'
+  'gdb: integrated C/C++ & Rust debugging'
+)
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cmake -B build -S "$pkgname-$pkgver" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DUYAWA_ENABLE_HARDENING=ON \
+    -DUYAWA_BUILD_TESTS=OFF
+  cmake --build build
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install build
+  install -Dm644 "$pkgname-$pkgver/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

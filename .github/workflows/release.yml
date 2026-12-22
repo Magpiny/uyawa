@@ -1,0 +1,164 @@
+name: Uyawa Multi-Platform Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  version:
+    name: Resolve Release Version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.get_version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: get_version
+        name: Extract Version
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="$(grep -oE 'VERSION [0-9]+\.[0-9]+\.[0-9]+' CMakeLists.txt | head -n1 | awk '{print $2}')"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: ${VER}"
+
+  linux-arch-pkg:
+    name: Arch Linux Package (PKGBUILD & .pkg.tar.zst)
+    needs: version
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:base-devel
+    env:
+      UYAWA_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Arch Build Dependencies
+        run: |
+          pacman -Syu --noconfirm cmake ninja gcc pkgconf git \
+            wxwidgets-gtk3 gtk3 webkit2gtk-4.1 freetype2 harfbuzz tree-sitter libglvnd
+      - name: Build uyawa-${{ needs.version.outputs.version }}-linux-x86_64.pkg.tar.zst
+        run: |
+          useradd -m builder
+          mkdir -p /tmp/pkgbuild
+          sed "s/^pkgver=.*/pkgver=${UYAWA_VERSION}/" packaging/linux/arch/PKGBUILD > /tmp/pkgbuild/PKGBUILD
+          tar czf "/tmp/pkgbuild/uyawa-${UYAWA_VERSION}.tar.gz" --transform "s,^\.,uyawa-${UYAWA_VERSION}," --exclude='.git' --exclude='build' .
+          chown -R builder:builder /tmp/pkgbuild
+          su - builder -c "cd /tmp/pkgbuild && makepkg -f --noconfirm"
+          mkdir -p dist
+          cp /tmp/pkgbuild/uyawa-*.pkg.tar.zst "dist/uyawa-${UYAWA_VERSION}-linux-x86_64.pkg.tar.zst"
+          cp /tmp/pkgbuild/PKGBUILD dist/PKGBUILD
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch-pkg
+          path: dist/*
+
+  linux-appimage:
+    name: Linux x86_64 AppImage & Tarball
+    needs: version
+    runs-on: ubuntu-24.04
+    env:
+      UYAWA_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build g++ pkg-config python3-pip wget file \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libfreetype-dev libharfbuzz-dev \
+            libgl-dev libegl-dev libfuse2
+          python3 -m pip install --break-system-packages "cmake>=4.2"
+      - name: Build Hardened Release
+        run: |
+          cmake --preset linux-x64-release -DUYAWA_ENABLE_HARDENING=ON -DUYAWA_BUILD_TESTS=ON
+          cmake --build --preset linux-x64-release
+          ctest --test-dir build/linux-x64-release --output-on-failure
+          strip --strip-unneeded build/linux-x64-release/uyawa
+      - name: Package AppImage & Portable Tarball
+        run: |
+          mkdir -p dist
+          wget -q https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage -O /tmp/appimagetool
+          chmod +x /tmp/appimagetool
+          APPIMAGE_EXTRACT_AND_RUN=1 PATH="/tmp:${PATH}" \
+            bash packaging/linux/appimage/build_appimage.sh build/linux-x64-release "dist/uyawa-${UYAWA_VERSION}-linux-x86_64.AppImage"
+          tar czf "dist/uyawa-${UYAWA_VERSION}-linux-x86_64.tar.gz" -C build/linux-x64-release uyawa plugins
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-appimage
+          path: dist/*
+
+  windows-release:
+    name: Windows ${{ matrix.arch }} (EXE + ZIP + MSI)
+    needs: version
+    runs-on: windows-2025
+    env:
+      UYAWA_VERSION: ${{ needs.version.outputs.version }}
+    strategy:
+      matrix:
+        include:
+          - arch: x64
+            cmake_arch: x64
+            wix_arch: x64
+          - arch: arm64
+            cmake_arch: ARM64
+            wix_arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CMake & WiX Toolset v4
+        shell: pwsh
+        run: |
+          python -m pip install "cmake>=4.2"
+          dotnet tool install --global wix --version 4.0.5
+      - name: Build Hardened Windows ${{ matrix.arch }} Binary
+        shell: pwsh
+        run: |
+          cmake -S . -B build/win-${{ matrix.arch }} -G "Visual Studio 17 2022" -A ${{ matrix.cmake_arch }} `
+            -DUYAWA_ENABLE_HARDENING=ON -DUYAWA_BUILD_GUI=ON -DUYAWA_BUILD_TESTS=OFF
+          cmake --build build/win-${{ matrix.arch }} --config Release --parallel
+      - name: Package EXE, ZIP & MSI (uyawa-${{ needs.version.outputs.version }}-windows-${{ matrix.arch }})
+        shell: pwsh
+        run: |
+          $ver = $env:UYAWA_VERSION
+          $base = "uyawa-$ver-windows-${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $stage = "build/stage-${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "build/win-${{ matrix.arch }}/Release/uyawa.exe" "dist/$base.exe"
+          Copy-Item "build/win-${{ matrix.arch }}/Release/uyawa.exe" "$stage/$base.exe"
+          Copy-Item -Recurse assets "$stage/assets"
+          Copy-Item -Recurse po "$stage/po"
+          Copy-Item LICENSE "$stage/LICENSE"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/$base.zip" -Force
+          wix build packaging/windows/uyawa.wxs -arch ${{ matrix.wix_arch }} `
+            -d BuildDir="build\win-${{ matrix.arch }}\Release" `
+            -o "dist/$base.msi"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.arch }}
+          path: dist/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [linux-arch-pkg, linux-appimage, windows-release]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: |
+          cd release-artifacts
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-artifacts/*

@@ -1,0 +1,2669 @@
+// /////////////////////////////////////////////////////////////////////////////
+// Name:        src/ui/editor_canvas.cpp
+// Purpose:     Interactive owner-rendered editor canvas implementation
+// Author:      Wanjare <wanjare@magpiny.dev>
+// Created:     2026-12-21
+// Copyright:   (c) 2026 Magpiny. All rights reserved.
+// Licence:     Apache-2.0
+// /////////////////////////////////////////////////////////////////////////////
+
+// SPDX-License-Identifier: Apache-2.0
+
+#include "uyawa/ui/editor_canvas.hpp"
+
+#include <wx/clipbrd.h>
+#include <wx/dataobj.h>
+#include <wx/dcbuffer.h>
+#include <wx/rawbmp.h>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cmath>
+#include <filesystem>
+#include <string>
+
+#include "uyawa/platform/fs_atomic.hpp"
+#include "uyawa/render/gpu_probe.hpp"
+#include "uyawa/ui/font_catalog.hpp"
+
+#ifndef _WIN32
+#include <dlfcn.h>
+#include <GL/gl.h>
+#endif
+
+namespace uyawa::ui {
+
+namespace {
+
+#ifndef _WIN32
+[[nodiscard]] void *resolve_linux_gl_proc(const char *name) {
+    using ProcFn = void *(*)(const char *);
+    static ProcFn egl_get_proc = reinterpret_cast<ProcFn>(dlsym(RTLD_DEFAULT, "eglGetProcAddress"));
+    static ProcFn glx_get_proc =
+        reinterpret_cast<ProcFn>(dlsym(RTLD_DEFAULT, "glXGetProcAddressARB"));
+    if (egl_get_proc != nullptr) {
+        if (void *p = egl_get_proc(name); p != nullptr) {
+            return p;
+        }
+    }
+    if (glx_get_proc != nullptr) {
+        if (void *p = glx_get_proc(name); p != nullptr) {
+            return p;
+        }
+    }
+    return dlsym(RTLD_DEFAULT, name);
+}
+#endif
+
+[[nodiscard]] std::uint16_t compute_effective_font_px(int base_dip, float ui_scale) noexcept {
+    const float scaled = static_cast<float>(base_dip) * std::clamp(ui_scale, 0.80F, 1.55F);
+    return static_cast<std::uint16_t>(std::clamp(std::lround(scaled), 10L, 48L));
+}
+
+}  // namespace
+
+EditorCanvas::EditorCanvas(wxWindow *parent, const uyawa::theme::ThemeRegistry &registry,
+                           uyawa::core::TextBuffer initial_buffer,
+                           CaretChangedCallback on_caret_changed, bool force_software)
+    : wxWindow(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxWANTS_CHARS | wxBORDER_NONE),
+      m_registry(&registry),
+      m_bus(std::move(initial_buffer)),
+      m_on_caret_changed(std::move(on_caret_changed)),
+      m_atlas(1024U, 256U) {
+    SetBackgroundStyle(wxBG_STYLE_PAINT);
+    SetCursor(wxCursor(wxCURSOR_IBEAM));
+    InitializeFonts();
+
+    Bind(wxEVT_PAINT, &EditorCanvas::OnPaint, this);
+    Bind(wxEVT_SIZE, &EditorCanvas::OnSize, this);
+    Bind(wxEVT_SHOW, [this](wxShowEvent &evt) {
+        if (evt.IsShown()) {
+            auto alive = m_alive;
+            CallAfter([this, alive]() {
+                if (!alive->load() || !IsShownOnScreen()) {
+                    return;
+                }
+#ifndef _WIN32
+                if (m_gl_surface != nullptr && m_gl_surface->IsShown()) {
+                    m_gl_surface->SetSize(GetClientSize());
+                    m_gl_surface->Refresh(false);
+                    m_gl_surface->Update();
+                    return;
+                }
+#endif
+                m_backend.MarkAllDirty();
+                Refresh(false);
+            });
+        }
+        evt.Skip();
+    });
+    Bind(wxEVT_MOUSEWHEEL, &EditorCanvas::OnMouseWheel, this);
+    Bind(wxEVT_LEFT_DOWN, &EditorCanvas::OnLeftDown, this);
+    Bind(wxEVT_LEFT_DCLICK, &EditorCanvas::OnLeftDClick, this);
+    Bind(wxEVT_MOTION, &EditorCanvas::OnMouseMove, this);
+    Bind(wxEVT_LEAVE_WINDOW, &EditorCanvas::OnMouseLeave, this);
+    Bind(wxEVT_LEFT_UP, &EditorCanvas::OnLeftUp, this);
+    Bind(wxEVT_CHAR, &EditorCanvas::OnChar, this);
+    Bind(wxEVT_KEY_DOWN, &EditorCanvas::OnKeyDown, this);
+
+    InitializeGpuSurface(force_software);
+}
+
+EditorCanvas::~EditorCanvas() {
+    m_alive->store(false);
+    m_query_highlighter.StopAsyncWorker();
+    if (m_blame_thread.joinable()) {
+        m_blame_thread.request_stop();
+        m_blame_thread.join();
+    }
+#ifndef _WIN32
+    if (m_gl_surface != nullptr && m_gl_context != nullptr && m_gl_surface->IsShownOnScreen()) {
+        m_gl_context->SetCurrent(*m_gl_surface);
+    }
+    m_gl_backend.reset();
+    m_gl_context.reset();
+#endif
+}
+
+void EditorCanvas::Refresh(bool eraseBackground, const wxRect *rect) {
+#ifndef _WIN32
+    if (m_gl_surface != nullptr && m_gl_surface->IsShown()) {
+        m_gl_surface->Refresh(false);
+        return;
+    }
+#endif
+    wxWindow::Refresh(eraseBackground, rect);
+}
+
+wxWindow *EditorCanvas::InputSurface() noexcept {
+#ifndef _WIN32
+    if (m_gl_surface != nullptr && m_gl_surface->IsShown()) {
+        return m_gl_surface;
+    }
+#endif
+    return this;
+}
+
+void EditorCanvas::SetFocus() {
+#ifndef _WIN32
+    if (m_gl_surface != nullptr && m_gl_surface->IsShown()) {
+        m_gl_surface->SetFocus();
+        return;
+    }
+#endif
+    wxWindow::SetFocus();
+}
+
+void EditorCanvas::InitializeGpuSurface(bool force_software) {
+#ifndef _WIN32
+    if (force_software) {
+        return;
+    }
+    wxGLAttributes disp_attrs;
+    disp_attrs.PlatformDefaults().RGBA().DoubleBuffer().EndList();
+    if (!wxGLCanvas::IsDisplaySupported(disp_attrs)) {
+        return;
+    }
+    m_gl_surface = new wxGLCanvas(this, disp_attrs, wxID_ANY, wxDefaultPosition, GetClientSize(),
+                                  wxWANTS_CHARS | wxBORDER_NONE);
+    m_gl_surface->SetBackgroundStyle(wxBG_STYLE_PAINT);
+    m_gl_surface->SetCursor(wxCursor(wxCURSOR_IBEAM));
+
+    wxGLContextAttrs ctx_attrs;
+    ctx_attrs.PlatformDefaults().CoreProfile().OGLVersion(3, 3).EndList();
+    m_gl_context = std::make_unique<wxGLContext>(m_gl_surface, nullptr, &ctx_attrs);
+    if (!m_gl_context->IsOK()) {
+        FallbackToCpuBackend();
+        return;
+    }
+
+    m_gl_surface->Bind(wxEVT_PAINT, &EditorCanvas::OnGlPaint, this);
+    m_gl_surface->Bind(wxEVT_MOUSEWHEEL, &EditorCanvas::OnMouseWheel, this);
+    m_gl_surface->Bind(wxEVT_LEFT_DOWN, &EditorCanvas::OnLeftDown, this);
+    m_gl_surface->Bind(wxEVT_LEFT_DCLICK, &EditorCanvas::OnLeftDClick, this);
+    m_gl_surface->Bind(wxEVT_MOTION, &EditorCanvas::OnMouseMove, this);
+    m_gl_surface->Bind(wxEVT_LEAVE_WINDOW, &EditorCanvas::OnMouseLeave, this);
+    m_gl_surface->Bind(wxEVT_LEFT_UP, &EditorCanvas::OnLeftUp, this);
+    m_gl_surface->Bind(wxEVT_CHAR, &EditorCanvas::OnChar, this);
+    m_gl_surface->Bind(wxEVT_KEY_DOWN, &EditorCanvas::OnKeyDown, this);
+#else
+    (void)force_software;
+#endif
+}
+
+void EditorCanvas::FallbackToCpuBackend() {
+    m_gpu_active = false;
+    m_gl_backend.reset();
+#ifndef _WIN32
+    m_gl_context.reset();
+    if (m_gl_surface != nullptr) {
+        m_gl_surface->Hide();
+        m_gl_surface->Destroy();
+        m_gl_surface = nullptr;
+    }
+#endif
+    m_backend.MarkAllDirty();
+    NotifyCaret();
+    wxWindow::Refresh(false);
+}
+
+bool EditorCanvas::EnsureGpuInitialized() {
+#ifndef _WIN32
+    if (m_gpu_active) {
+        return true;
+    }
+    if (m_gpu_init_attempted || m_gl_surface == nullptr || m_gl_context == nullptr) {
+        return false;
+    }
+    if (!m_gl_surface->IsShownOnScreen()) {
+        return false;
+    }
+    m_gpu_init_attempted = true;
+    if (!m_gl_context->SetCurrent(*m_gl_surface)) {
+        FallbackToCpuBackend();
+        return false;
+    }
+
+    const char *raw_renderer = reinterpret_cast<const char *>(glGetString(GL_RENDERER));
+    const char *raw_vendor = reinterpret_cast<const char *>(glGetString(GL_VENDOR));
+    uyawa::render::GpuAdapterDescriptor adapter;
+    adapter.m_renderer = raw_renderer != nullptr ? std::string(raw_renderer) : std::string{};
+    adapter.m_vendor = raw_vendor != nullptr ? std::string(raw_vendor) : std::string{};
+    adapter.m_api_available = !adapter.m_renderer.empty();
+
+    const auto decision =
+        uyawa::render::select_render_backend(uyawa::render::RendererPreference::AUTO, adapter,
+                                             uyawa::render::SelectedBackendKind::OPENGL33);
+    if (decision.m_kind != uyawa::render::SelectedBackendKind::OPENGL33) {
+        FallbackToCpuBackend();
+        return false;
+    }
+
+    auto created = uyawa::render::OpenGL33Backend::Create(&resolve_linux_gl_proc);
+    if (!created) {
+        FallbackToCpuBackend();
+        return false;
+    }
+    m_gl_backend = std::move(*created);
+    m_gpu_renderer_name = adapter.m_renderer;
+    m_gpu_active = true;
+    NotifyCaret();
+    return true;
+#else
+    return false;
+#endif
+}
+
+void EditorCanvas::OnGlPaint(wxPaintEvent & /*evt*/) {
+#ifndef _WIN32
+    if (m_gl_surface == nullptr) {
+        return;
+    }
+    wxPaintDC dc(m_gl_surface);
+    const wxSize client = m_gl_surface->GetClientSize();
+    if (client.GetWidth() <= 0 || client.GetHeight() <= 0) {
+        return;
+    }
+    if (!EnsureGpuInitialized()) {
+        return;
+    }
+    if (!m_gl_context->SetCurrent(*m_gl_surface)) {
+        return;
+    }
+
+    const uyawa::render::ViewportSize vp{static_cast<std::uint32_t>(client.GetWidth()),
+                                         static_cast<std::uint32_t>(client.GetHeight())};
+    m_gl_backend->SetContentScale(static_cast<float>(m_gl_surface->GetContentScaleFactor()));
+    m_gl_backend->BeginFrame(vp);
+    const std::uint64_t atlas_gen_before = m_atlas.Generation();
+    BuildFrameCommands(vp);
+    if (m_atlas.Generation() != atlas_gen_before) {
+        // Atlas wrapped mid-frame: rebuild once so every glyph shares the current atlas generation.
+        BuildFrameCommands(vp);
+    }
+    m_gl_backend->SyncAtlas(m_atlas);
+    m_gl_backend->SubmitCommands(m_commands, m_atlas);
+    m_gl_backend->EndFrame();
+    m_gl_surface->SwapBuffers();
+#endif
+}
+
+void EditorCanvas::InitializeFonts() {
+    auto created = uyawa::render::FontManager::Create();
+    if (!created) {
+        return;
+    }
+    m_fonts = std::move(*created);
+    m_fonts.SetStyle(m_config.m_font_bold, m_config.m_font_italic);
+    const std::filesystem::path primary_path = m_config.m_font_path.empty()
+                                                   ? find_default_coding_font().m_file_path
+                                                   : m_config.m_font_path;
+    const auto px = compute_effective_font_px(FromDIP(static_cast<int>(m_config.m_font_size)),
+                                              m_config.m_ui_scale);
+    if (!primary_path.empty()) {
+        m_has_font = m_fonts.LoadFaceFromFile(primary_path, px).has_value();
+    }
+    // Append installed Nerd Font, Unicode symbol, and color emoji fallback faces by default.
+    if (m_has_font) {
+        for (const auto &fb : discover_symbol_fallback_fonts()) {
+            if (fb != primary_path) {
+                (void)m_fonts.LoadFaceFromFile(fb, px);
+            }
+        }
+    }
+}
+
+float EditorCanvas::LineHeightPx() const noexcept {
+    if (!m_has_font) {
+        return 20.0F;
+    }
+    return std::max(16.0F, m_fonts.PrimaryMetrics().m_line_height + 4.0F);
+}
+
+float EditorCanvas::GutterWidthPx() const {
+    if (!m_config.m_show_line_numbers) {
+        return 0.0F;
+    }
+    const float scale = std::clamp(m_config.m_ui_scale, 0.80F, 1.55F);
+    const auto lines = std::max<std::size_t>(1U, m_bus.Buffer().LineCount());
+    std::size_t digits = 1U;
+    for (std::size_t v = lines; v >= 10U; v /= 10U) {
+        ++digits;
+    }
+    const std::size_t min_digits = std::max<std::size_t>(3U, digits);
+    const float cell_w =
+        m_has_font ? std::max(7.0F, m_fonts.PrimaryMetrics().m_cell_width) : (9.0F * scale);
+    const float git_col_w = static_cast<float>(FromDIP(18)) * scale;
+    const float num_col_w =
+        (static_cast<float>(min_digits) * cell_w) + static_cast<float>(FromDIP(10));
+    const float diag_col_w = static_cast<float>(FromDIP(14)) * scale;
+    const float fold_col_w = static_cast<float>(FromDIP(14)) * scale;
+    return git_col_w + num_col_w + diag_col_w + fold_col_w;
+}
+
+void EditorCanvas::ApplyTheme() {
+    m_backend.MarkAllDirty();
+    Refresh(false);
+}
+
+std::string_view EditorCanvas::VimModeBadge() const noexcept {
+    if (!m_config.m_vim_mode) {
+        return {};
+    }
+    switch (m_vim_state) {
+        case VimModeState::NORMAL:
+            return "VIM: NORMAL";
+        case VimModeState::INSERT:
+            return "VIM: INSERT";
+        case VimModeState::VISUAL:
+            return "VIM: VISUAL";
+    }
+    return "VIM: NORMAL";
+}
+
+wxRect EditorCanvas::ComputeMinimapRect(wxSize client) const {
+    if (!m_config.m_show_minimap || client.GetWidth() < FromDIP(460) || client.GetHeight() < 80) {
+        return {};
+    }
+    const int sb_w = FromDIP(14);
+    const int mm_w = FromDIP(82);
+    return wxRect(client.GetWidth() - sb_w - mm_w, 0, mm_w, client.GetHeight());
+}
+
+void EditorCanvas::ScrollFromMinimapY(int y_px, const wxRect &mm_rect) {
+    if (mm_rect.IsEmpty()) {
+        return;
+    }
+    const auto sb = ComputeScrollbarGeometry(GetClientSize());
+    if (!sb.m_visible) {
+        return;
+    }
+    const auto total_lines = m_bus.Buffer().LineCount();
+    const auto mm_rows =
+        std::min<std::size_t>(total_lines, static_cast<std::size_t>(mm_rect.GetHeight() / 3));
+    const float content_h = std::max(1.0F, static_cast<float>(mm_rows * 3U));
+    const float ratio =
+        std::clamp(static_cast<float>(y_px - mm_rect.GetTop()) / content_h, 0.0F, 1.0F);
+    m_scroll_y = ratio * sb.m_max_scroll;
+}
+
+void EditorCanvas::TriggerAsyncGitBlame(std::uint32_t zero_based_row) {
+    if (!m_config.m_show_git_blame || !m_file_path.has_value()) {
+        m_blame_text.clear();
+        m_blame_row = UINT32_MAX;
+        return;
+    }
+    if (zero_based_row == m_blame_row) {
+        return;
+    }
+    m_blame_row = zero_based_row;
+    m_blame_text.clear();
+    const auto path = *m_file_path;
+    const std::uint32_t one_based = zero_based_row + 1U;
+    if (m_blame_thread.joinable()) {
+        m_blame_thread.request_stop();
+        m_blame_thread.join();
+    }
+    m_blame_thread = std::jthread([this, path, zero_based_row, one_based](std::stop_token stop) {
+        if (stop.stop_requested()) {
+            return;
+        }
+        const auto info = uyawa::services::read_git_blame_line(path, one_based);
+        if (stop.stop_requested() || !info.has_value()) {
+            return;
+        }
+        std::string text = info->m_author;
+        if (!info->m_relative_time.empty()) {
+            text += " · " + info->m_relative_time;
+        }
+        if (!info->m_summary.empty()) {
+            std::string sum = info->m_summary;
+            if (sum.size() > 48U) {
+                sum.resize(45U);
+                sum += "...";
+            }
+            text += " · " + sum;
+        }
+        auto alive = m_alive;
+        CallAfter([this, alive, zero_based_row, text = std::move(text)]() {
+            if (!alive->load()) {
+                return;
+            }
+            if (m_blame_row == zero_based_row) {
+                m_blame_text = text;
+                Refresh(false);
+            }
+        });
+    });
+}
+
+void EditorCanvas::ApplyConfig(const EditorCanvasConfig &config) {
+    const auto old_px = compute_effective_font_px(FromDIP(static_cast<int>(m_config.m_font_size)),
+                                                  m_config.m_ui_scale);
+    const auto new_px =
+        compute_effective_font_px(FromDIP(static_cast<int>(config.m_font_size)), config.m_ui_scale);
+    const bool font_path_changed = (config.m_font_path != m_config.m_font_path);
+    const bool font_size_changed = (new_px != old_px);
+    const bool font_style_changed = (config.m_font_bold != m_config.m_font_bold ||
+                                     config.m_font_italic != m_config.m_font_italic);
+    const bool lig_changed = (config.m_enable_ligatures != m_config.m_enable_ligatures);
+    const bool vim_toggled = (config.m_vim_mode != m_config.m_vim_mode);
+    m_config = config;
+    if (vim_toggled) {
+        m_vim_state = VimModeState::NORMAL;
+        m_vim_pending_op = '\0';
+        NotifyCaret();
+    }
+    if (font_path_changed || font_size_changed) {
+        m_shaper.Clear();
+        m_atlas.Clear();
+        InitializeFonts();
+    } else if (font_style_changed) {
+        m_fonts.SetStyle(m_config.m_font_bold, m_config.m_font_italic);
+        m_atlas.Clear();
+    } else if (lig_changed) {
+        m_shaper.Clear();
+    }
+    m_backend.MarkAllDirty();
+    Refresh(false);
+}
+
+void EditorCanvas::SelectActiveSearchMatch() {
+    if (!m_active_match_index.has_value() || *m_active_match_index >= m_search_matches.size()) {
+        return;
+    }
+    const auto &m = m_search_matches[*m_active_match_index];
+    m_bus.Selections().SetSingle(uyawa::core::Selection::Span(m.m_range.m_start, m.m_range.m_end));
+    EnsurePrimaryCaretVisible();
+    NotifyCaret();
+}
+
+std::size_t EditorCanvas::SetSearchMatches(std::vector<uyawa::services::SearchMatch> matches,
+                                           SearchJumpPolicy jump) {
+    m_search_matches = std::move(matches);
+    if (m_search_matches.empty()) {
+        m_active_match_index.reset();
+        Refresh(false);
+        return 0U;
+    }
+
+    const auto caret = m_bus.Selections().Primary().m_head;
+    std::size_t nearest = 0U;
+    for (std::size_t i = 0U; i < m_search_matches.size(); ++i) {
+        if (m_search_matches[i].m_range.m_start >= caret) {
+            nearest = i;
+            break;
+        }
+    }
+    m_active_match_index = nearest;
+    if (jump == SearchJumpPolicy::JUMP_TO_NEAREST) {
+        SelectActiveSearchMatch();
+    }
+    Refresh(false);
+    return m_search_matches.size();
+}
+
+void EditorCanvas::ClearSearchMatches() {
+    if (!m_search_matches.empty() || m_active_match_index.has_value()) {
+        m_search_matches.clear();
+        m_active_match_index.reset();
+        Refresh(false);
+    }
+}
+
+std::optional<std::size_t> EditorCanvas::FindNextMatch() {
+    if (m_search_matches.empty()) {
+        m_active_match_index.reset();
+        return std::nullopt;
+    }
+    if (!m_active_match_index.has_value()) {
+        m_active_match_index = 0U;
+    } else {
+        m_active_match_index = (*m_active_match_index + 1U) % m_search_matches.size();
+    }
+    SelectActiveSearchMatch();
+    Refresh(false);
+    return m_active_match_index;
+}
+
+std::optional<std::size_t> EditorCanvas::FindPreviousMatch() {
+    if (m_search_matches.empty()) {
+        m_active_match_index.reset();
+        return std::nullopt;
+    }
+    if (!m_active_match_index.has_value()) {
+        m_active_match_index = m_search_matches.size() - 1U;
+    } else {
+        m_active_match_index =
+            (*m_active_match_index + m_search_matches.size() - 1U) % m_search_matches.size();
+    }
+    SelectActiveSearchMatch();
+    Refresh(false);
+    return m_active_match_index;
+}
+
+bool EditorCanvas::ReplaceCurrentMatch(std::string_view replacement) {
+    if (!m_active_match_index.has_value() || *m_active_match_index >= m_search_matches.size()) {
+        return false;
+    }
+    const auto range = m_search_matches[*m_active_match_index].m_range;
+    m_bus.Selections().SetSingle(uyawa::core::Selection::Span(range.m_start, range.m_end));
+    const auto res =
+        m_bus.Dispatch(uyawa::core::CommandId::INSERT_TEXT,
+                       uyawa::core::CommandPayload{.m_text = std::string(replacement)});
+    if (!res) {
+        return false;
+    }
+    EnsurePrimaryCaretVisible();
+    NotifyCaret();
+    Refresh(false);
+    return true;
+}
+
+std::size_t EditorCanvas::ReplaceAllMatches(std::string_view replacement) {
+    if (m_search_matches.empty()) {
+        return 0U;
+    }
+    const std::size_t count = m_search_matches.size();
+    m_bus.Selections().SetSingle(uyawa::core::Selection::Span(m_search_matches[0].m_range.m_start,
+                                                              m_search_matches[0].m_range.m_end));
+    for (std::size_t i = 1U; i < m_search_matches.size(); ++i) {
+        m_bus.Selections().Add(uyawa::core::Selection::Span(m_search_matches[i].m_range.m_start,
+                                                            m_search_matches[i].m_range.m_end));
+    }
+    const auto res =
+        m_bus.Dispatch(uyawa::core::CommandId::INSERT_TEXT,
+                       uyawa::core::CommandPayload{.m_text = std::string(replacement)});
+    if (!res) {
+        return 0U;
+    }
+    m_search_matches.clear();
+    m_active_match_index.reset();
+    EnsurePrimaryCaretVisible();
+    NotifyCaret();
+    Refresh(false);
+    return count;
+}
+
+void EditorCanvas::SetLanguage(uyawa::syntax::LanguageId lang) {
+    m_language = lang;
+    (void)m_query_highlighter.LoadLanguage(lang);
+    m_parsed_version = UINT64_MAX;
+    Refresh(false);
+}
+
+auto EditorCanvas::SaveToDisk(const std::filesystem::path &path)
+    -> std::expected<void, uyawa::core::IoError> {
+    const std::string content = m_bus.Buffer().SerializeForDisk();
+    auto res = uyawa::platform::write_file_atomic(path, content);
+    if (!res) {
+        return std::unexpected(res.error());
+    }
+    m_file_path = path;
+    m_bus.MarkSaved();
+    if (!m_diff_base_is_git_head) {
+        SetDiffBaseText(content, false);
+    }
+    return {};
+}
+
+void EditorCanvas::SetDiffBaseText(std::string_view base_utf8, bool is_git_head) {
+    m_diff_base_lines = uyawa::services::split_lines_utf8(base_utf8);
+    m_diff_base_is_git_head = is_git_head;
+    m_fold_diff_version = UINT64_MAX;
+    Refresh(false);
+}
+
+void EditorCanvas::ToggleFoldAtCursor() {
+    RefreshFoldAndDiffState();
+    const auto pt = m_bus.Buffer().ByteToPoint(m_bus.Selections().Primary().m_head);
+    if (!pt) {
+        return;
+    }
+    if (m_display_map.ToggleFoldAt(pt->m_row)) {
+        EnsurePrimaryCaretVisible();
+        Refresh(false);
+    }
+}
+
+void EditorCanvas::FoldAll() {
+    RefreshFoldAndDiffState();
+    m_display_map.FoldAll();
+    m_scroll_y = 0.0F;
+    Refresh(false);
+}
+
+void EditorCanvas::UnfoldAll() {
+    RefreshFoldAndDiffState();
+    m_display_map.UnfoldAll();
+    EnsurePrimaryCaretVisible();
+    Refresh(false);
+}
+
+void EditorCanvas::SetLspDiagnostics(std::vector<uyawa::lsp::UnifiedDiagnostic> diagnostics) {
+    m_lsp_diagnostics = std::move(diagnostics);
+    std::uint32_t errs = 0U;
+    std::uint32_t warns = 0U;
+    std::uint32_t infos = 0U;
+    for (const auto &d : m_lsp_diagnostics) {
+        if (d.m_severity == uyawa::lsp::DiagnosticSeverity::ERROR) {
+            ++errs;
+        } else if (d.m_severity == uyawa::lsp::DiagnosticSeverity::WARNING) {
+            ++warns;
+        } else {
+            ++infos;
+        }
+    }
+    m_error_count = errs;
+    m_warning_count = warns;
+    m_info_count = infos;
+    NotifyCaret();
+    m_backend.MarkAllDirty();
+    Refresh(false);
+}
+
+uyawa::core::Utf16Point EditorCanvas::PrimaryCaretUtf16Point() const {
+    const auto pt = m_bus.Buffer().ByteToPoint(m_bus.Selections().Primary().m_head);
+    if (!pt) {
+        return {};
+    }
+    return uyawa::core::Utf16Point{pt->m_row, pt->m_column};
+}
+
+void EditorCanvas::InsertCompletionText(std::string_view insert_text) {
+    if (insert_text.empty()) {
+        return;
+    }
+    const auto head = m_bus.Selections().Primary().m_head;
+    const auto pt = m_bus.Buffer().ByteToPoint(head);
+    if (pt) {
+        if (const auto lr = m_bus.Buffer().LineByteRange(pt->m_row); lr) {
+            const auto line_text = m_bus.Buffer().LineText(pt->m_row).value_or(std::string{});
+            const std::size_t col = std::min<std::size_t>(head - lr->m_start, line_text.size());
+            std::size_t start_col = col;
+            while (start_col > 0U &&
+                   (std::isalnum(static_cast<unsigned char>(line_text[start_col - 1U])) != 0 ||
+                    line_text[start_col - 1U] == '_')) {
+                --start_col;
+            }
+            m_bus.Selections().SetSingle(
+                uyawa::core::Selection::Span(lr->m_start + start_col, head));
+        }
+    }
+    (void)m_bus.Dispatch(uyawa::core::CommandId::INSERT_TEXT,
+                         uyawa::core::CommandPayload{.m_text = std::string(insert_text)});
+    EnsurePrimaryCaretVisible();
+    NotifyCaret();
+    Refresh(false);
+}
+
+void EditorCanvas::RefreshFoldAndDiffState() {
+    const auto ver = m_bus.Buffer().Version();
+    if (ver == m_fold_diff_version) {
+        return;
+    }
+    const bool had_prior = (m_fold_diff_version != UINT64_MAX);
+    m_fold_diff_version = ver;
+    if (had_prior && m_on_buffer_changed) {
+        m_on_buffer_changed(ver);
+    }
+    if (m_bus.Buffer().ByteLength() > (2ULL * 1024ULL * 1024ULL)) {
+        m_gutter_markers.clear();
+        return;
+    }
+    m_display_map.SetFoldRegions(uyawa::core::DisplayMap::ComputeBraceFoldRegions(m_bus.Buffer()));
+    if (!m_diff_base_lines.empty()) {
+        const auto cur_lines = uyawa::services::split_lines_utf8(m_bus.Buffer().FullText());
+        const auto hunks = uyawa::services::compute_line_diff(m_diff_base_lines, cur_lines);
+        m_gutter_markers = uyawa::services::project_gutter_markers(
+            hunks, static_cast<uyawa::core::LineIndex>(cur_lines.size()));
+    } else {
+        m_gutter_markers.clear();
+    }
+}
+
+void EditorCanvas::Undo() {
+    (void)m_bus.Dispatch(uyawa::core::CommandId::UNDO);
+    EnsurePrimaryCaretVisible();
+    NotifyCaret();
+    Refresh(false);
+}
+
+void EditorCanvas::Redo() {
+    (void)m_bus.Dispatch(uyawa::core::CommandId::REDO);
+    EnsurePrimaryCaretVisible();
+    NotifyCaret();
+    Refresh(false);
+}
+
+void EditorCanvas::Cut() {
+    CopyToClipboard();
+    (void)m_bus.Dispatch(uyawa::core::CommandId::ERASE_BACKWARD);
+    EnsurePrimaryCaretVisible();
+    NotifyCaret();
+    Refresh(false);
+}
+
+void EditorCanvas::Copy() {
+    CopyToClipboard();
+}
+
+void EditorCanvas::Paste() {
+    PasteFromClipboard();
+    EnsurePrimaryCaretVisible();
+    NotifyCaret();
+    Refresh(false);
+}
+
+void EditorCanvas::SelectAll() {
+    (void)m_bus.Dispatch(uyawa::core::CommandId::SELECT_ALL);
+    NotifyCaret();
+    Refresh(false);
+}
+
+void EditorCanvas::SelectNextOccurrence() {
+    (void)m_bus.Dispatch(uyawa::core::CommandId::SELECT_NEXT_OCCURRENCE);
+    EnsurePrimaryCaretVisible();
+    NotifyCaret();
+    Refresh(false);
+}
+
+void EditorCanvas::DuplicateLine() {
+    (void)m_bus.Dispatch(uyawa::core::CommandId::DUPLICATE_LINE);
+    EnsurePrimaryCaretVisible();
+    NotifyCaret();
+    Refresh(false);
+}
+
+void EditorCanvas::ToggleLineComment() {
+    std::string prefix = "//";
+    switch (m_language) {
+        case uyawa::syntax::LanguageId::PYTHON:
+        case uyawa::syntax::LanguageId::BASH:
+        case uyawa::syntax::LanguageId::CMAKE:
+        case uyawa::syntax::LanguageId::ELIXIR:
+        case uyawa::syntax::LanguageId::R:
+            prefix = "#";
+            break;
+        case uyawa::syntax::LanguageId::SQL:
+            prefix = "--";
+            break;
+        case uyawa::syntax::LanguageId::C:
+        case uyawa::syntax::LanguageId::CPP:
+        case uyawa::syntax::LanguageId::RUST:
+        case uyawa::syntax::LanguageId::JAVASCRIPT:
+        case uyawa::syntax::LanguageId::TYPESCRIPT:
+        case uyawa::syntax::LanguageId::GO:
+        case uyawa::syntax::LanguageId::QML:
+        case uyawa::syntax::LanguageId::KOTLIN:
+        case uyawa::syntax::LanguageId::JSON:
+        case uyawa::syntax::LanguageId::MARKDOWN:
+        case uyawa::syntax::LanguageId::HTML:
+        case uyawa::syntax::LanguageId::CSS:
+        case uyawa::syntax::LanguageId::PLAIN_TEXT:
+            prefix = "//";
+            break;
+    }
+
+    const auto sel_range = m_bus.Selections().Primary().Range();
+    const auto start_pt = m_bus.Buffer().ByteToPoint(sel_range.m_start);
+    const auto end_pt = m_bus.Buffer().ByteToPoint(sel_range.m_end);
+    if (!start_pt || !end_pt) {
+        return;
+    }
+    const auto first_row = start_pt->m_row;
+    const auto last_row = end_pt->m_row;
+    const auto r_start = m_bus.Buffer().LineByteRange(first_row);
+    const auto r_end = m_bus.Buffer().LineByteRange(last_row);
+    if (!r_start || !r_end) {
+        return;
+    }
+
+    bool all_commented = true;
+    for (auto row = first_row; row <= last_row; ++row) {
+        const auto text = m_bus.Buffer().LineText(row).value_or(std::string{});
+        const auto pos = text.find_first_not_of(" \t");
+        if (pos == std::string::npos) {
+            continue;
+        }
+        if (text.compare(pos, prefix.size(), prefix) != 0) {
+            all_commented = false;
+            break;
+        }
+    }
+
+    std::string rebuilt;
+    for (auto row = first_row; row <= last_row; ++row) {
+        if (row > first_row) {
+            rebuilt.push_back('\n');
+        }
+        std::string text = m_bus.Buffer().LineText(row).value_or(std::string{});
+        const auto pos = text.find_first_not_of(" \t");
+        if (pos != std::string::npos) {
+            if (all_commented) {
+                std::size_t erase_len = prefix.size();
+                if (pos + erase_len < text.size() && text[pos + erase_len] == ' ') {
+                    ++erase_len;
+                }
+                text.erase(pos, erase_len);
+            } else {
+                text.insert(pos, prefix + " ");
+            }
+        }
+        rebuilt += text;
+    }
+
+    m_bus.Selections().SetSingle(uyawa::core::Selection::Span(r_start->m_start, r_end->m_end));
+    (void)m_bus.Dispatch(uyawa::core::CommandId::INSERT_TEXT,
+                         uyawa::core::CommandPayload{.m_text = std::move(rebuilt)});
+    EnsurePrimaryCaretVisible();
+    NotifyCaret();
+    Refresh(false);
+}
+
+void EditorCanvas::MoveLineUp() {
+    const auto pt = m_bus.Buffer().ByteToPoint(m_bus.Selections().Primary().m_head);
+    if (!pt || pt->m_row == 0U) {
+        return;
+    }
+    const auto row = pt->m_row;
+    const auto above_r = m_bus.Buffer().LineByteRange(row - 1U);
+    const auto cur_r = m_bus.Buffer().LineByteRange(row);
+    if (!above_r || !cur_r) {
+        return;
+    }
+    const std::string above_txt = m_bus.Buffer().LineText(row - 1U).value_or(std::string{});
+    const std::string cur_txt = m_bus.Buffer().LineText(row).value_or(std::string{});
+    const std::string swapped = cur_txt + "\n" + above_txt;
+    m_bus.Selections().SetSingle(uyawa::core::Selection::Span(above_r->m_start, cur_r->m_end));
+    (void)m_bus.Dispatch(uyawa::core::CommandId::INSERT_TEXT,
+                         uyawa::core::CommandPayload{.m_text = swapped});
+    const auto new_col =
+        std::min<std::uint32_t>(pt->m_column, static_cast<std::uint32_t>(cur_txt.size()));
+    m_bus.Selections().SetSingle(uyawa::core::Selection::Caret(above_r->m_start + new_col));
+    EnsurePrimaryCaretVisible();
+    NotifyCaret();
+    Refresh(false);
+}
+
+void EditorCanvas::MoveLineDown() {
+    const auto pt = m_bus.Buffer().ByteToPoint(m_bus.Selections().Primary().m_head);
+    if (!pt || pt->m_row + 1U >= m_bus.Buffer().LineCount()) {
+        return;
+    }
+    const auto row = pt->m_row;
+    const auto cur_r = m_bus.Buffer().LineByteRange(row);
+    const auto below_r = m_bus.Buffer().LineByteRange(row + 1U);
+    if (!cur_r || !below_r) {
+        return;
+    }
+    const std::string cur_txt = m_bus.Buffer().LineText(row).value_or(std::string{});
+    const std::string below_txt = m_bus.Buffer().LineText(row + 1U).value_or(std::string{});
+    const std::string swapped = below_txt + "\n" + cur_txt;
+    m_bus.Selections().SetSingle(uyawa::core::Selection::Span(cur_r->m_start, below_r->m_end));
+    (void)m_bus.Dispatch(uyawa::core::CommandId::INSERT_TEXT,
+                         uyawa::core::CommandPayload{.m_text = swapped});
+    const auto new_start = cur_r->m_start + below_txt.size() + 1U;
+    const auto new_col =
+        std::min<std::uint32_t>(pt->m_column, static_cast<std::uint32_t>(cur_txt.size()));
+    m_bus.Selections().SetSingle(uyawa::core::Selection::Caret(new_start + new_col));
+    EnsurePrimaryCaretVisible();
+    NotifyCaret();
+    Refresh(false);
+}
+
+void EditorCanvas::GoToLineColumn(std::uint32_t one_based_line, std::uint32_t one_based_col) {
+    const auto total = m_bus.Buffer().LineCount();
+    if (total == 0U) {
+        return;
+    }
+    const auto row = std::min<uyawa::core::LineIndex>(
+        one_based_line > 0U ? (one_based_line - 1U) : 0U, total - 1U);
+    const auto range = m_bus.Buffer().LineByteRange(row);
+    if (!range) {
+        return;
+    }
+    const auto col = one_based_col > 0U ? (one_based_col - 1U) : 0U;
+    const auto offset = std::min(range->m_end, range->m_start + col);
+    m_bus.Selections().SetSingle(uyawa::core::Selection::Caret(offset));
+
+    // Center target row in viewport (accounting for folded visual rows).
+    RefreshFoldAndDiffState();
+    const auto vrow = m_display_map.BufferLineToVisualRow(row);
+    const float view_h = static_cast<float>(GetClientSize().GetHeight());
+    const float target_y = static_cast<float>(vrow) * LineHeightPx();
+    const auto sb = ComputeScrollbarGeometry(GetClientSize());
+    m_scroll_y =
+        std::clamp(target_y - (view_h * 0.4F), 0.0F, sb.m_visible ? sb.m_max_scroll : 0.0F);
+    EnsurePrimaryCaretVisible();
+    NotifyCaret();
+    Refresh(false);
+}
+
+EditorCanvas::ScrollbarGeometry EditorCanvas::ComputeHScrollbarGeometry(wxSize client) const {
+    ScrollbarGeometry hsb;
+    if (!m_has_font || client.GetWidth() <= 0 || client.GetHeight() <= 0) {
+        return hsb;
+    }
+    const float gutter_w = GutterWidthPx();
+    const float pad_left = static_cast<float>(FromDIP(uyawa::theme::space::MD));
+    const float view_w =
+        static_cast<float>(client.GetWidth()) - gutter_w - static_cast<float>(FromDIP(14));
+    if (view_w <= 32.0F) {
+        return hsb;
+    }
+    const float max_line_px = pad_left +
+                              (static_cast<float>(m_bus.Buffer().MaxLineBytes()) *
+                               m_fonts.PrimaryMetrics().m_cell_width) +
+                              static_cast<float>(FromDIP(48));
+    if (max_line_px <= view_w) {
+        return hsb;
+    }
+    const int track_h = FromDIP(12);
+    const float thumb_w =
+        std::max(static_cast<float>(FromDIP(28)), (view_w / max_line_px) * view_w);
+    const float max_scroll = std::max(1.0F, max_line_px - view_w);
+    const float clamped = std::clamp(m_scroll_x, 0.0F, max_scroll);
+    const float thumb_x = gutter_w + ((clamped / max_scroll) * (view_w - thumb_w));
+
+    hsb.m_visible = true;
+    hsb.m_max_scroll = max_scroll;
+    hsb.m_track = wxRect(static_cast<int>(gutter_w), client.GetHeight() - track_h,
+                         static_cast<int>(view_w), track_h);
+    hsb.m_thumb = wxRect(static_cast<int>(std::round(thumb_x)), client.GetHeight() - track_h,
+                         static_cast<int>(std::round(thumb_w)), track_h);
+    return hsb;
+}
+
+void EditorCanvas::ScrollFromHThumbLeft(int thumb_left_px, const ScrollbarGeometry &hsb) {
+    if (!hsb.m_visible) {
+        return;
+    }
+    const float travel =
+        std::max(1.0F, static_cast<float>(hsb.m_track.GetWidth() - hsb.m_thumb.GetWidth()));
+    const float rel = static_cast<float>(thumb_left_px - hsb.m_track.GetLeft());
+    const float clamped = std::clamp(rel, 0.0F, travel);
+    m_scroll_x = (clamped / travel) * hsb.m_max_scroll;
+}
+
+std::optional<std::pair<uyawa::core::ByteOffset, uyawa::core::ByteOffset>>
+EditorCanvas::FindMatchingBrackets() const {
+    const auto total = m_bus.Buffer().ByteLength();
+    if (total == 0U) {
+        return std::nullopt;
+    }
+    const auto head = m_bus.Selections().Primary().m_head;
+    auto char_at = [&](uyawa::core::ByteOffset off) -> char {
+        if (off >= total) {
+            return '\0';
+        }
+        const auto s = m_bus.Buffer().SliceText(uyawa::core::ByteRange{off, off + 1U});
+        return (s && !s->empty()) ? (*s)[0] : '\0';
+    };
+
+    uyawa::core::ByteOffset probe = head;
+    char ch = char_at(head);
+    auto is_bracket = [](char c) {
+        return c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}';
+    };
+    if (!is_bracket(ch) && head > 0U) {
+        const char prev = char_at(head - 1U);
+        if (is_bracket(prev)) {
+            probe = head - 1U;
+            ch = prev;
+        }
+    }
+    if (!is_bracket(ch)) {
+        return std::nullopt;
+    }
+
+    const bool forward = (ch == '(' || ch == '[' || ch == '{');
+    const char target = (ch == '(')   ? ')'
+                        : (ch == '[') ? ']'
+                        : (ch == '{') ? '}'
+                        : (ch == ')') ? '('
+                        : (ch == ']') ? '['
+                                      : '{';
+
+    constexpr std::uint64_t kMaxWindow = 32768ULL;
+    if (forward) {
+        const auto win_end = std::min(total, probe + kMaxWindow);
+        const auto slice = m_bus.Buffer().SliceText(uyawa::core::ByteRange{probe, win_end});
+        if (!slice) {
+            return std::nullopt;
+        }
+        int depth = 0;
+        for (std::size_t i = 0U; i < slice->size(); ++i) {
+            if ((*slice)[i] == ch) {
+                ++depth;
+            } else if ((*slice)[i] == target) {
+                if (--depth == 0) {
+                    return std::make_pair(probe, probe + i);
+                }
+            }
+        }
+    } else {
+        const auto win_start = probe > kMaxWindow ? (probe - kMaxWindow) : 0ULL;
+        const auto slice = m_bus.Buffer().SliceText(uyawa::core::ByteRange{win_start, probe + 1U});
+        if (!slice) {
+            return std::nullopt;
+        }
+        int depth = 0;
+        for (std::size_t i = slice->size(); i-- > 0U;) {
+            if ((*slice)[i] == ch) {
+                ++depth;
+            } else if ((*slice)[i] == target) {
+                if (--depth == 0) {
+                    return std::make_pair(win_start + i, probe);
+                }
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+EditorCanvas::ScrollbarGeometry EditorCanvas::ComputeScrollbarGeometry(wxSize client) const {
+    ScrollbarGeometry sb;
+    const float vh = static_cast<float>(client.GetHeight());
+    if (client.GetWidth() <= 0 || vh <= 16.0F) {
+        return sb;
+    }
+
+    const float line_h = LineHeightPx();
+    const float pad_top = static_cast<float>(FromDIP(uyawa::theme::space::SM));
+    const auto vis_lines = m_display_map.VisualRowCount(m_bus.Buffer().LineCount());
+    const float doc_h = pad_top + (static_cast<float>(vis_lines) * line_h) + line_h;
+    if (doc_h <= vh) {
+        return sb;
+    }
+
+    const int track_w = FromDIP(14);
+    const float thumb_h = std::max(static_cast<float>(FromDIP(28)), (vh / doc_h) * vh);
+    const float max_scroll = std::max(1.0F, doc_h - vh);
+    const float clamped_scroll = std::clamp(m_scroll_y, 0.0F, max_scroll);
+    const float thumb_y = (clamped_scroll / max_scroll) * (vh - thumb_h);
+
+    sb.m_visible = true;
+    sb.m_max_scroll = max_scroll;
+    sb.m_track = wxRect(client.GetWidth() - track_w, 0, track_w, client.GetHeight());
+    sb.m_thumb = wxRect(client.GetWidth() - track_w, static_cast<int>(std::round(thumb_y)), track_w,
+                        static_cast<int>(std::round(thumb_h)));
+    return sb;
+}
+
+void EditorCanvas::ScrollFromThumbTop(int thumb_top_px, const ScrollbarGeometry &sb) {
+    if (!sb.m_visible) {
+        return;
+    }
+    const float travel =
+        std::max(1.0F, static_cast<float>(sb.m_track.GetHeight() - sb.m_thumb.GetHeight()));
+    const float clamped_top = std::clamp(static_cast<float>(thumb_top_px), 0.0F, travel);
+    m_scroll_y = (clamped_top / travel) * sb.m_max_scroll;
+}
+
+void EditorCanvas::NotifyCaret() {
+    const auto pt = m_bus.Buffer().ByteToPoint(m_bus.Selections().Primary().m_head);
+    if (pt) {
+        TriggerAsyncGitBlame(pt->m_row);
+        if (m_on_caret_changed) {
+            m_on_caret_changed(pt->m_row + 1U, pt->m_column + 1U, m_bus.Selections().Count());
+        }
+    }
+}
+
+void EditorCanvas::EnsurePrimaryCaretVisible() {
+    const wxSize client = GetClientSize();
+    if (client.GetHeight() <= 0) {
+        return;
+    }
+    const auto pt = m_bus.Buffer().ByteToPoint(m_bus.Selections().Primary().m_head);
+    if (!pt) {
+        return;
+    }
+    const float line_h = LineHeightPx();
+    const float pad_top = static_cast<float>(FromDIP(uyawa::theme::space::SM));
+    const auto vrow = m_display_map.BufferLineToVisualRow(pt->m_row);
+    const float caret_y = pad_top + (static_cast<float>(vrow) * line_h);
+    const float view_h = static_cast<float>(client.GetHeight());
+    if (caret_y < m_scroll_y) {
+        m_scroll_y = std::max(0.0F, caret_y - pad_top);
+    } else if (caret_y + line_h > m_scroll_y + view_h) {
+        m_scroll_y = (caret_y + line_h) - view_h + pad_top;
+    }
+
+    if (m_has_font) {
+        const float gutter_w = GutterWidthPx();
+        const float pad_left = static_cast<float>(FromDIP(uyawa::theme::space::MD));
+        const float view_w = std::max(1.0F, static_cast<float>(client.GetWidth()) - gutter_w -
+                                                static_cast<float>(FromDIP(24)));
+        const float caret_x =
+            pad_left + (static_cast<float>(pt->m_column) * m_fonts.PrimaryMetrics().m_cell_width);
+        if (caret_x < m_scroll_x + pad_left) {
+            m_scroll_x = std::max(0.0F, caret_x - pad_left);
+        } else if (caret_x > m_scroll_x + view_w) {
+            m_scroll_x = caret_x - view_w + (m_fonts.PrimaryMetrics().m_cell_width * 4.0F);
+        }
+    }
+}
+
+void EditorCanvas::CopyToClipboard() {
+    const std::string text = m_bus.ExtractSelectedText();
+    if (text.empty()) {
+        return;
+    }
+    if (wxTheClipboard->Open()) {
+        wxTheClipboard->SetData(new wxTextDataObject(wxString::FromUTF8(text)));
+        wxTheClipboard->Close();
+    }
+}
+
+void EditorCanvas::PasteFromClipboard() {
+    if (!wxTheClipboard->Open()) {
+        return;
+    }
+    if (wxTheClipboard->IsSupported(wxDF_UNICODETEXT)) {
+        wxTextDataObject data;
+        if (wxTheClipboard->GetData(data)) {
+            const auto utf8 = data.GetText().utf8_string();
+            (void)m_bus.Dispatch(uyawa::core::CommandId::INSERT_TEXT,
+                                 uyawa::core::CommandPayload{.m_text = utf8});
+        }
+    }
+    wxTheClipboard->Close();
+}
+
+uyawa::core::ByteOffset EditorCanvas::HitTestPoint(const wxPoint &pt) {
+    const float line_h = LineHeightPx();
+    const float pad_top = static_cast<float>(FromDIP(uyawa::theme::space::SM));
+    const float gutter_w = GutterWidthPx();
+    const float pad_left = static_cast<float>(FromDIP(uyawa::theme::space::MD));
+    const float doc_y = std::max(0.0F, static_cast<float>(pt.y) + m_scroll_y - pad_top);
+    const auto total_lines = m_bus.Buffer().LineCount();
+    const auto total_vrows = m_display_map.VisualRowCount(total_lines);
+    const auto raw_vrow = static_cast<uyawa::core::LineIndex>(doc_y / line_h);
+    const auto max_vrow = total_vrows > 0U ? (total_vrows - 1U) : 0U;
+    const auto row = m_display_map.VisualRowToBufferLine(std::min(raw_vrow, max_vrow), total_lines);
+    const auto line_range = m_bus.Buffer().LineByteRange(row);
+    if (!line_range) {
+        return 0U;
+    }
+
+    const float target_x = (static_cast<float>(pt.x) + m_scroll_x) - (gutter_w + pad_left);
+    if (target_x <= 0.0F || !m_has_font) {
+        return line_range->m_start;
+    }
+
+    const auto line_text = m_bus.Buffer().LineText(row).value_or(std::string{});
+    const auto &shaped = m_shaper.ShapeLine(m_fonts, line_text);
+    float pen_x = 0.0F;
+    for (const auto &sg : shaped.m_glyphs) {
+        const float mid = pen_x + (sg.m_x_advance * 0.5F);
+        if (target_x < mid) {
+            return line_range->m_start + sg.m_cluster_byte;
+        }
+        pen_x += sg.m_x_advance;
+    }
+    return line_range->m_end;
+}
+
+void EditorCanvas::BuildFrameCommands(uyawa::render::ViewportSize vp) {
+    m_commands.Clear();
+    const auto &theme = m_registry->Active();
+    m_commands.m_clear_color = uyawa::render::ColorRgba::FromRgb24(theme.m_ui.m_canvas);
+
+    if (!m_has_font) {
+        return;
+    }
+
+    const auto metrics = m_fonts.PrimaryMetrics();
+    const float line_h = LineHeightPx();
+    const float gutter_w = GutterWidthPx();
+    const float pad_left = static_cast<float>(FromDIP(uyawa::theme::space::MD));
+    const float pad_top = static_cast<float>(FromDIP(uyawa::theme::space::SM));
+
+    // Gutter background & 1px hairline divider (when line numbers enabled).
+    if (gutter_w > 0.0F) {
+        m_commands.m_rects.push_back(uyawa::render::RectCmd{
+            0.0F, 0.0F, gutter_w, static_cast<float>(vp.m_height), 0.0F,
+            uyawa::render::ColorRgba::FromRgb24(theme.m_editor.m_gutter_bg)});
+        m_commands.m_rects.push_back(
+            uyawa::render::RectCmd{gutter_w - 1.0F, 0.0F, 1.0F, static_cast<float>(vp.m_height),
+                                   0.0F, uyawa::render::ColorRgba::FromRgb24(theme.m_ui.m_border)});
+    }
+
+    if (m_query_highlighter.HasGrammarAndQuery() && m_bus.Buffer().Version() != m_parsed_version &&
+        m_bus.Buffer().ByteLength() <= (2ULL * 1024ULL * 1024ULL)) {
+        const auto ver = m_bus.Buffer().Version();
+        m_parsed_version = ver;
+        auto alive = m_alive;
+        m_query_highlighter.SubmitParseAsync(
+            m_bus.Buffer().FullText(), ver,
+            [this, alive](std::uint64_t /*parsed_ver*/, std::uint32_t new_err) {
+                CallAfter([this, alive, new_err]() {
+                    if (!alive->load()) {
+                        return;
+                    }
+                    if (new_err != m_error_count && m_lsp_diagnostics.empty()) {
+                        m_error_count = new_err;
+                        NotifyCaret();
+                    }
+                    m_backend.MarkAllDirty();
+                    Refresh(false);
+                });
+            });
+    }
+
+    RefreshFoldAndDiffState();
+
+    const auto total_lines = m_bus.Buffer().LineCount();
+    const auto total_vrows = m_display_map.VisualRowCount(total_lines);
+    const auto first_vrow =
+        static_cast<uyawa::core::LineIndex>(std::max(0.0F, (m_scroll_y - pad_top) / line_h));
+    const auto vis_rows =
+        static_cast<uyawa::core::LineIndex>((static_cast<float>(vp.m_height) / line_h) + 3.0F);
+    const auto end_vrow = std::min(total_vrows, first_vrow + vis_rows);
+
+    const auto primary_pt = m_bus.Buffer()
+                                .ByteToPoint(m_bus.Selections().Primary().m_head)
+                                .value_or(uyawa::core::Point{});
+    const auto mm_rect =
+        ComputeMinimapRect(wxSize(static_cast<int>(vp.m_width), static_cast<int>(vp.m_height)));
+    const float code_area_right =
+        mm_rect.IsEmpty() ? static_cast<float>(vp.m_width) : static_cast<float>(mm_rect.GetLeft());
+    const float text_right_clip =
+        mm_rect.IsEmpty() ? (static_cast<float>(vp.m_width) - static_cast<float>(FromDIP(16)))
+                          : static_cast<float>(mm_rect.GetLeft() - FromDIP(10));
+
+    // Pass 1a: Active line highlight + selected-word occurrences + search matches +
+    // multi-selection.
+    const auto sel_color = uyawa::render::ColorRgba::FromRgb24(theme.m_ui.m_selection_bg, 210U);
+    const auto word_occ_color = uyawa::render::ColorRgba::FromRgb24(theme.m_ui.m_accent, 48U);
+    const auto match_color =
+        uyawa::render::ColorRgba::FromRgb24(theme.m_editor.m_search_match_bg, 200U);
+    const auto active_match_color = uyawa::render::ColorRgba::FromRgb24(theme.m_ui.m_accent, 110U);
+
+    // Extract single-line selected word (2..64 chars) to softly highlight matching occurrences.
+    std::string selected_word;
+    if (const auto &psel = m_bus.Selections().Primary(); !psel.IsCaret()) {
+        const auto pr = psel.Range();
+        if (pr.Length() >= 2U && pr.Length() <= 64U) {
+            if (const auto s = m_bus.Buffer().SliceText(pr);
+                s && s->find('\n') == std::string::npos) {
+                bool all_space = true;
+                for (char ch : *s) {
+                    if (ch != ' ' && ch != '\t') {
+                        all_space = false;
+                        break;
+                    }
+                }
+                if (!all_space) {
+                    selected_word = *s;
+                }
+            }
+        }
+    }
+    for (uyawa::core::LineIndex vrow = first_vrow; vrow < end_vrow; ++vrow) {
+        const auto row = m_display_map.VisualRowToBufferLine(vrow, total_lines);
+        const float row_y = (pad_top + (static_cast<float>(vrow) * line_h)) - m_scroll_y;
+        if (m_config.m_highlight_active_line && row == primary_pt.m_row) {
+            m_commands.m_rects.push_back(uyawa::render::RectCmd{
+                gutter_w, row_y, std::max(0.0F, code_area_right - gutter_w), line_h, 0.0F,
+                uyawa::render::ColorRgba::FromRgb24(theme.m_editor.m_active_line_bg)});
+        }
+
+        const auto line_range = m_bus.Buffer().LineByteRange(row);
+        if (!line_range) {
+            continue;
+        }
+        const auto line_text = m_bus.Buffer().LineText(row).value_or(std::string{});
+        const auto &shaped = m_shaper.ShapeLine(m_fonts, line_text);
+
+        auto col_to_x = [&](uyawa::core::ByteOffset byte_in_line) -> float {
+            float x = (gutter_w + pad_left) - m_scroll_x;
+            for (const auto &sg : shaped.m_glyphs) {
+                if (sg.m_cluster_byte >= byte_in_line) {
+                    return x;
+                }
+                x += sg.m_x_advance;
+            }
+            return x;
+        };
+
+        // Subtle vertical indent guides at each tab stop within leading whitespace.
+        const std::size_t tab_w = std::max<std::size_t>(2U, m_config.m_tab_width);
+        std::size_t lead_spaces = 0U;
+        while (lead_spaces < line_text.size() && line_text[lead_spaces] == ' ') {
+            ++lead_spaces;
+        }
+        const auto guide_col = uyawa::render::ColorRgba::FromRgb24(theme.m_editor.m_indent_guide);
+        for (std::size_t col = tab_w; col <= lead_spaces; col += tab_w) {
+            const float gx =
+                (gutter_w + pad_left + (static_cast<float>(col) * metrics.m_cell_width)) -
+                m_scroll_x;
+            if (gx >= gutter_w) {
+                m_commands.m_rects.push_back(
+                    uyawa::render::RectCmd{gx, row_y, 1.0F, line_h, 0.0F, guide_col});
+            }
+        }
+
+        // Soft occurrence highlights for the currently selected word.
+        if (!selected_word.empty()) {
+            std::size_t pos = 0U;
+            while ((pos = line_text.find(selected_word, pos)) != std::string::npos) {
+                const float x0 = col_to_x(pos);
+                const float x1 = col_to_x(pos + selected_word.size());
+                if (x1 > x0 && x1 > gutter_w) {
+                    m_commands.m_rects.push_back(uyawa::render::RectCmd{
+                        std::max(gutter_w, x0), row_y + 1.0F, x1 - std::max(gutter_w, x0),
+                        line_h - 2.0F, 2.0F, word_occ_color});
+                }
+                pos += selected_word.size();
+            }
+        }
+
+        for (std::size_t mi = 0U; mi < m_search_matches.size(); ++mi) {
+            const auto r = m_search_matches[mi].m_range;
+            if (r.m_end <= line_range->m_start || r.m_start >= line_range->m_end) {
+                continue;
+            }
+            const auto seg_start = std::max(r.m_start, line_range->m_start) - line_range->m_start;
+            const auto seg_end = std::min(r.m_end, line_range->m_end) - line_range->m_start;
+            const float x0 = col_to_x(seg_start);
+            const float x1 = col_to_x(seg_end);
+            if (x1 > x0) {
+                const bool is_active =
+                    m_active_match_index.has_value() && *m_active_match_index == mi;
+                m_commands.m_rects.push_back(
+                    uyawa::render::RectCmd{x0, row_y, x1 - x0, line_h, 2.0F,
+                                           is_active ? active_match_color : match_color});
+            }
+        }
+
+        for (const auto &sel : m_bus.Selections().Selections()) {
+            if (sel.IsCaret()) {
+                continue;
+            }
+            const auto r = sel.Range();
+            if (r.m_end <= line_range->m_start || r.m_start > line_range->m_end) {
+                continue;
+            }
+            const auto seg_start = std::max(r.m_start, line_range->m_start) - line_range->m_start;
+            const auto seg_end = std::min(r.m_end, line_range->m_end) - line_range->m_start;
+            const float x0 = col_to_x(seg_start);
+            float x1 = col_to_x(seg_end);
+            if (r.m_end > line_range->m_end) {
+                x1 += metrics.m_cell_width;  // Visual newline selection cue
+            }
+            if (x1 > x0) {
+                m_commands.m_rects.push_back(
+                    uyawa::render::RectCmd{x0, row_y, x1 - x0, line_h, 0.0F, sel_color});
+            }
+        }
+    }
+
+    // Pass 1b: Matching bracket highlight boxes.
+    if (const auto brackets = FindMatchingBrackets(); brackets.has_value()) {
+        const auto br_col =
+            uyawa::render::ColorRgba::FromRgb24(theme.m_editor.m_matching_bracket, 210U);
+        for (const auto boff : {brackets->first, brackets->second}) {
+            const auto bpt = m_bus.Buffer().ByteToPoint(boff);
+            if (!bpt) {
+                continue;
+            }
+            const auto bvrow = m_display_map.BufferLineToVisualRow(bpt->m_row);
+            if (bvrow < first_vrow || bvrow >= end_vrow) {
+                continue;
+            }
+            const float by = (pad_top + (static_cast<float>(bvrow) * line_h)) - m_scroll_y;
+            const float bx =
+                (gutter_w + pad_left + (static_cast<float>(bpt->m_column) * metrics.m_cell_width)) -
+                m_scroll_x;
+            if (bx >= gutter_w) {
+                m_commands.m_rects.push_back(
+                    uyawa::render::RectCmd{bx, by, metrics.m_cell_width, line_h, 2.0F, br_col});
+            }
+        }
+    }
+
+    // Pass 1b & 3: Git diff bars (left), line numbers (middle), diagnostic icons & fold chevrons
+    // (right).
+    const auto text_col = uyawa::render::ColorRgba::FromRgb24(theme.m_ui.m_text_primary);
+    const auto caret_col = uyawa::render::ColorRgba::FromRgb24(theme.m_ui.m_accent);
+    const float scale = std::clamp(m_config.m_ui_scale, 0.80F, 1.55F);
+    const float diag_col_w = static_cast<float>(FromDIP(14)) * scale;
+    const float fold_col_w = static_cast<float>(FromDIP(14)) * scale;
+
+    for (uyawa::core::LineIndex vrow = first_vrow; vrow < end_vrow; ++vrow) {
+        const auto row = m_display_map.VisualRowToBufferLine(vrow, total_lines);
+        const float row_y = (pad_top + (static_cast<float>(vrow) * line_h)) - m_scroll_y;
+        const float baseline = row_y + metrics.m_ascender + 2.0F;
+
+        if (gutter_w > 0.0F) {
+            // 1. LEFT of line number: Crisp Git signs ('+' added, '~' modified, '-' deleted).
+            if (row < m_gutter_markers.size() &&
+                m_gutter_markers[row] != uyawa::services::GutterDiffKind::UNCHANGED) {
+                const auto kind = m_gutter_markers[row];
+                std::string_view sign = "~";
+                std::uint32_t sign_rgb = theme.m_editor.m_diff_modified;
+                if (kind == uyawa::services::GutterDiffKind::ADDED) {
+                    sign = "+";
+                    sign_rgb = theme.m_editor.m_diff_added;
+                } else if (kind == uyawa::services::GutterDiffKind::DELETED_BELOW) {
+                    sign = "-";
+                    sign_rgb = theme.m_editor.m_diff_deleted;
+                }
+                const auto &shaped_sign = m_shaper.ShapeLine(m_fonts, sign);
+                float sx = static_cast<float>(FromDIP(4));
+                const auto sign_col = uyawa::render::ColorRgba::FromRgb24(sign_rgb);
+                for (const auto &sg : shaped_sign.m_glyphs) {
+                    const uyawa::render::GlyphKey key{sg.m_face_id, sg.m_glyph_id,
+                                                      m_fonts.PixelSize()};
+                    if (const auto entry = m_atlas.GetOrRasterize(m_fonts, key);
+                        entry && entry->m_width > 0U && entry->m_height > 0U) {
+                        m_commands.m_mono_glyphs.push_back(uyawa::render::GlyphCmd{
+                            sx + sg.m_x_offset + static_cast<float>(entry->m_bearing_x),
+                            baseline - sg.m_y_offset - static_cast<float>(entry->m_bearing_y),
+                            entry->m_x, entry->m_y, entry->m_width, entry->m_height, sign_col});
+                    }
+                    sx += sg.m_x_advance;
+                }
+            }
+
+            // 2. MIDDLE: Line number (right-aligned before diagnostic + fold columns).
+            const std::string num_str = std::to_string(row + 1U);
+            const auto &shaped_num = m_shaper.ShapeLine(m_fonts, num_str);
+            float num_x = gutter_w - diag_col_w - fold_col_w - static_cast<float>(FromDIP(4)) -
+                          shaped_num.m_total_advance;
+            const auto num_color = uyawa::render::ColorRgba::FromRgb24(
+                row == primary_pt.m_row ? theme.m_editor.m_gutter_active_text
+                                        : theme.m_editor.m_gutter_text);
+            for (const auto &sg : shaped_num.m_glyphs) {
+                const uyawa::render::GlyphKey key{sg.m_face_id, sg.m_glyph_id, m_fonts.PixelSize()};
+                if (const auto entry = m_atlas.GetOrRasterize(m_fonts, key);
+                    entry && entry->m_width > 0U && entry->m_height > 0U) {
+                    m_commands.m_mono_glyphs.push_back(uyawa::render::GlyphCmd{
+                        num_x + sg.m_x_offset + static_cast<float>(entry->m_bearing_x),
+                        baseline - sg.m_y_offset - static_cast<float>(entry->m_bearing_y),
+                        entry->m_x, entry->m_y, entry->m_width, entry->m_height, num_color});
+                }
+                num_x += sg.m_x_advance;
+            }
+
+            // 3. RIGHT of line number: Error (red), Warning (amber), or Info (blue) diagnostic
+            // marker.
+            if (!m_lsp_diagnostics.empty()) {
+                std::uint8_t worst = 0U;  // 0=none, 1=error, 2=warning, 3=info
+                for (const auto &d : m_lsp_diagnostics) {
+                    if (row >= d.m_start.m_row && row <= d.m_end.m_row) {
+                        const std::uint8_t s =
+                            (d.m_severity == uyawa::lsp::DiagnosticSeverity::ERROR)     ? 1U
+                            : (d.m_severity == uyawa::lsp::DiagnosticSeverity::WARNING) ? 2U
+                                                                                        : 3U;
+                        if (worst == 0U || s < worst) {
+                            worst = s;
+                        }
+                    }
+                }
+                if (worst == 1U || worst == 2U) {
+                    const std::uint32_t diag_rgb =
+                        (worst == 1U) ? theme.m_status.m_error : theme.m_status.m_warning;
+                    const float dot_sz = std::clamp(static_cast<float>(FromDIP(5)), 4.0F, 6.0F);
+                    const float dx =
+                        gutter_w - diag_col_w - fold_col_w + ((diag_col_w - dot_sz) * 0.5F);
+                    const float dy = row_y + ((line_h - dot_sz) * 0.5F);
+                    m_commands.m_rects.push_back(
+                        uyawa::render::RectCmd{dx, dy, dot_sz, dot_sz, dot_sz * 0.5F,
+                                               uyawa::render::ColorRgba::FromRgb24(diag_rgb)});
+                }
+            }
+
+            // 4. FAR RIGHT of gutter: Fold chevron (always shown when collapsed, hover-only when
+            // expanded).
+            if (m_display_map.IsFoldHeader(row)) {
+                const bool collapsed = m_display_map.IsFoldCollapsed(row);
+                if (collapsed || m_hover_gutter) {
+                    const std::string_view chevron = collapsed ? ">" : "v";
+                    const auto &shaped_ch = m_shaper.ShapeLine(m_fonts, chevron);
+                    float ch_x = gutter_w - fold_col_w + static_cast<float>(FromDIP(1));
+                    const auto ch_col = uyawa::render::ColorRgba::FromRgb24(
+                        collapsed ? theme.m_ui.m_accent : theme.m_editor.m_gutter_text);
+                    for (const auto &sg : shaped_ch.m_glyphs) {
+                        const uyawa::render::GlyphKey key{sg.m_face_id, sg.m_glyph_id,
+                                                          m_fonts.PixelSize()};
+                        if (const auto entry = m_atlas.GetOrRasterize(m_fonts, key);
+                            entry && entry->m_width > 0U && entry->m_height > 0U) {
+                            m_commands.m_mono_glyphs.push_back(uyawa::render::GlyphCmd{
+                                ch_x + sg.m_x_offset + static_cast<float>(entry->m_bearing_x),
+                                baseline - sg.m_y_offset - static_cast<float>(entry->m_bearing_y),
+                                entry->m_x, entry->m_y, entry->m_width, entry->m_height, ch_col});
+                        }
+                        ch_x += sg.m_x_advance;
+                    }
+                }
+            }
+        }
+
+        const auto line_range = m_bus.Buffer().LineByteRange(row);
+        const auto line_text = m_bus.Buffer().LineText(row).value_or(std::string{});
+        const auto spans = (m_query_highlighter.IsActive() && line_range)
+                               ? m_query_highlighter.HighlightLineRange(
+                                     static_cast<std::uint32_t>(line_range->m_start),
+                                     static_cast<std::uint32_t>(line_range->m_end))
+                               : uyawa::syntax::highlight_line_fast(line_text, m_language);
+        const auto lig_mode = m_config.m_enable_ligatures ? uyawa::render::LigatureMode::ENABLED
+                                                          : uyawa::render::LigatureMode::DISABLED;
+        const auto &shaped = m_shaper.ShapeLine(m_fonts, line_text, lig_mode);
+        float pen_x = (gutter_w + pad_left) - m_scroll_x;
+
+        std::size_t span_idx = 0U;
+        for (const auto &sg : shaped.m_glyphs) {
+            while (span_idx < spans.size() && spans[span_idx].m_end_byte <= sg.m_cluster_byte) {
+                ++span_idx;
+            }
+            if (pen_x + sg.m_x_advance < gutter_w || pen_x >= text_right_clip) {
+                pen_x += sg.m_x_advance;
+                continue;
+            }
+            uyawa::render::ColorRgba glyph_col = text_col;
+            if (span_idx < spans.size() && sg.m_cluster_byte >= spans[span_idx].m_start_byte &&
+                sg.m_cluster_byte < spans[span_idx].m_end_byte) {
+                glyph_col = uyawa::render::ColorRgba::FromRgb24(
+                    uyawa::syntax::resolve_token_rgb(spans[span_idx].m_kind, theme));
+            }
+            const uyawa::render::GlyphKey key{sg.m_face_id, sg.m_glyph_id, m_fonts.PixelSize()};
+            if (const auto entry = m_atlas.GetOrRasterize(m_fonts, key);
+                entry && entry->m_width > 0U && entry->m_height > 0U) {
+                const float draw_x = pen_x + sg.m_x_offset + static_cast<float>(entry->m_bearing_x);
+                if (draw_x >= gutter_w &&
+                    draw_x + static_cast<float>(entry->m_width) <= text_right_clip) {
+                    const uyawa::render::GlyphCmd cmd{
+                        draw_x,
+                        baseline - sg.m_y_offset - static_cast<float>(entry->m_bearing_y),
+                        entry->m_x,
+                        entry->m_y,
+                        entry->m_width,
+                        entry->m_height,
+                        glyph_col};
+                    if (entry->m_format == uyawa::render::GlyphFormat::COLOR_RGBA8) {
+                        m_commands.m_color_glyphs.push_back(cmd);
+                    } else {
+                        m_commands.m_mono_glyphs.push_back(cmd);
+                    }
+                }
+            }
+            pen_x += sg.m_x_advance;
+        }
+
+        // Draw a subtle MDL collapsed-fold pill ("...") at the end of collapsed header lines.
+        if (m_display_map.IsFoldCollapsed(row)) {
+            const auto &shaped_dots = m_shaper.ShapeLine(m_fonts, "...");
+            const float pill_x = pen_x + static_cast<float>(FromDIP(6));
+            const float pill_w = shaped_dots.m_total_advance + static_cast<float>(FromDIP(10));
+            if (pill_x >= gutter_w && pill_x < static_cast<float>(vp.m_width)) {
+                m_commands.m_rects.push_back(uyawa::render::RectCmd{
+                    pill_x, row_y + 2.0F, pill_w, line_h - 4.0F,
+                    static_cast<float>(FromDIP(uyawa::theme::radius::XS)),
+                    uyawa::render::ColorRgba::FromRgb24(theme.m_ui.m_surface_elev)});
+                float dx = pill_x + static_cast<float>(FromDIP(5));
+                const auto dot_col = uyawa::render::ColorRgba::FromRgb24(theme.m_ui.m_accent);
+                for (const auto &sg : shaped_dots.m_glyphs) {
+                    const uyawa::render::GlyphKey key{sg.m_face_id, sg.m_glyph_id,
+                                                      m_fonts.PixelSize()};
+                    if (const auto entry = m_atlas.GetOrRasterize(m_fonts, key);
+                        entry && entry->m_width > 0U && entry->m_height > 0U) {
+                        m_commands.m_mono_glyphs.push_back(uyawa::render::GlyphCmd{
+                            dx + sg.m_x_offset + static_cast<float>(entry->m_bearing_x),
+                            baseline - sg.m_y_offset - static_cast<float>(entry->m_bearing_y),
+                            entry->m_x, entry->m_y, entry->m_width, entry->m_height, dot_col});
+                    }
+                    dx += sg.m_x_advance;
+                }
+            }
+        }
+
+        // Draw live LSP diagnostic squiggles (red error / amber warning only; keep info quiet).
+        if (!m_lsp_diagnostics.empty()) {
+            const float squiggle_y = row_y + line_h - 3.0F;
+            for (const auto &d : m_lsp_diagnostics) {
+                if (d.m_severity != uyawa::lsp::DiagnosticSeverity::ERROR &&
+                    d.m_severity != uyawa::lsp::DiagnosticSeverity::WARNING) {
+                    continue;
+                }
+                if (row < d.m_start.m_row || row > d.m_end.m_row) {
+                    continue;
+                }
+                const auto c0 = (row == d.m_start.m_row) ? d.m_start.m_column : 0U;
+                const auto c1 = (row == d.m_end.m_row)
+                                    ? std::max(d.m_end.m_column, c0 + 1U)
+                                    : static_cast<uyawa::core::ColumnOffset>(line_text.size() + 1U);
+                const float x0 = std::max(
+                    gutter_w,
+                    (gutter_w + pad_left + (static_cast<float>(c0) * metrics.m_cell_width)) -
+                        m_scroll_x);
+                const float x1 = std::min(
+                    text_right_clip,
+                    (gutter_w + pad_left + (static_cast<float>(c1) * metrics.m_cell_width)) -
+                        m_scroll_x);
+                if (x1 <= x0) {
+                    continue;
+                }
+                const std::uint32_t rgb =
+                    (d.m_severity == uyawa::lsp::DiagnosticSeverity::ERROR) ? theme.m_status.m_error
+                    : (d.m_severity == uyawa::lsp::DiagnosticSeverity::WARNING)
+                        ? theme.m_status.m_warning
+                        : theme.m_status.m_info;
+                const auto sq_col = uyawa::render::ColorRgba::FromRgb24(rgb);
+                bool up = false;
+                for (float sx = x0; sx < x1; sx += 3.0F) {
+                    const float seg_w = std::min(3.0F, x1 - sx);
+                    m_commands.m_rects.push_back(uyawa::render::RectCmd{
+                        sx, up ? (squiggle_y - 1.0F) : squiggle_y, seg_w, 1.5F, 0.0F, sq_col});
+                    up = !up;
+                }
+            }
+        }
+
+        // Inline Ghost LSP Diagnostic virtual text (Neovim / Zed style).
+        bool drew_inline_diag = false;
+        if (m_config.m_show_inline_diagnostics && !m_lsp_diagnostics.empty()) {
+            const uyawa::lsp::UnifiedDiagnostic *best_diag = nullptr;
+            std::uint8_t best_rank = 99U;
+            std::size_t row_diag_count = 0U;
+            for (const auto &d : m_lsp_diagnostics) {
+                if (row >= d.m_start.m_row && row <= d.m_end.m_row) {
+                    ++row_diag_count;
+                    const std::uint8_t rank =
+                        (d.m_severity == uyawa::lsp::DiagnosticSeverity::ERROR)     ? 1U
+                        : (d.m_severity == uyawa::lsp::DiagnosticSeverity::WARNING) ? 2U
+                                                                                    : 3U;
+                    if (rank < best_rank) {
+                        best_rank = rank;
+                        best_diag = &d;
+                    }
+                }
+            }
+            if (best_diag != nullptr && !best_diag->m_message.empty()) {
+                std::string clean_msg;
+                clean_msg.reserve(std::min<std::size_t>(best_diag->m_message.size() + 16U, 128U));
+                clean_msg += (best_rank == 1U) ? "● " : (best_rank == 2U ? "▲ " : "◆ ");
+                bool prev_space = false;
+                for (char ch : best_diag->m_message) {
+                    if (ch == '\r' || ch == '\n' || ch == '\t') {
+                        if (!prev_space) {
+                            clean_msg.push_back(' ');
+                            prev_space = true;
+                        }
+                    } else {
+                        clean_msg.push_back(ch);
+                        prev_space = (ch == ' ');
+                    }
+                    if (clean_msg.size() >= 96U) {
+                        clean_msg += "…";
+                        break;
+                    }
+                }
+                if (row_diag_count > 1U) {
+                    clean_msg += " (+" + std::to_string(row_diag_count - 1U) + ")";
+                }
+
+                const float gx_start =
+                    std::max(pen_x + static_cast<float>(FromDIP(22)), gutter_w + pad_left);
+                if (gx_start + static_cast<float>(FromDIP(24)) < text_right_clip) {
+                    const std::uint32_t diag_rgb = (best_rank == 1U)   ? theme.m_status.m_error
+                                                   : (best_rank == 2U) ? theme.m_status.m_warning
+                                                                       : theme.m_status.m_info;
+                    const std::uint8_t text_alpha =
+                        (best_rank == 1U) ? 200U : (best_rank == 2U ? 190U : 165U);
+
+                    const auto &shaped_diag = m_shaper.ShapeLine(m_fonts, clean_msg);
+                    const float avail_text_w = std::max(0.0F, text_right_clip - gx_start);
+                    const float drawn_w = std::min(shaped_diag.m_total_advance, avail_text_w);
+
+                    if (drawn_w > 4.0F) {
+                        float gx = gx_start;
+                        const float gx_limit = gx_start + avail_text_w;
+                        const auto diag_col =
+                            uyawa::render::ColorRgba::FromRgb24(diag_rgb, text_alpha);
+                        for (const auto &sg : shaped_diag.m_glyphs) {
+                            if (gx + sg.m_x_advance > gx_limit) {
+                                break;
+                            }
+                            const uyawa::render::GlyphKey key{sg.m_face_id, sg.m_glyph_id,
+                                                              m_fonts.PixelSize()};
+                            if (const auto entry = m_atlas.GetOrRasterize(m_fonts, key);
+                                entry && entry->m_width > 0U && entry->m_height > 0U) {
+                                const float draw_x =
+                                    gx + sg.m_x_offset + static_cast<float>(entry->m_bearing_x);
+                                if (draw_x >= gutter_w &&
+                                    draw_x + static_cast<float>(entry->m_width) <= gx_limit) {
+                                    m_commands.m_mono_glyphs.push_back(uyawa::render::GlyphCmd{
+                                        draw_x,
+                                        baseline - sg.m_y_offset -
+                                            static_cast<float>(entry->m_bearing_y),
+                                        entry->m_x, entry->m_y, entry->m_width, entry->m_height,
+                                        diag_col});
+                                }
+                            }
+                            gx += sg.m_x_advance;
+                        }
+                        drew_inline_diag = true;
+                    }
+                }
+            }
+        }
+
+        // Inline Git Blame ghost annotation behind active line (Zed / VS Code style).
+        if (!drew_inline_diag && m_config.m_show_git_blame && row == primary_pt.m_row &&
+            row == m_blame_row && !m_blame_text.empty()) {
+            float bx = pen_x + static_cast<float>(FromDIP(28));
+            if (bx < text_right_clip) {
+                const auto &shaped_blame = m_shaper.ShapeLine(m_fonts, m_blame_text);
+                const auto blame_col =
+                    uyawa::render::ColorRgba::FromRgb24(theme.m_ui.m_text_muted, 145U);
+                for (const auto &sg : shaped_blame.m_glyphs) {
+                    if (bx + sg.m_x_advance > text_right_clip) {
+                        break;
+                    }
+                    const uyawa::render::GlyphKey key{sg.m_face_id, sg.m_glyph_id,
+                                                      m_fonts.PixelSize()};
+                    if (const auto entry = m_atlas.GetOrRasterize(m_fonts, key);
+                        entry && entry->m_width > 0U && entry->m_height > 0U) {
+                        const float draw_x =
+                            bx + sg.m_x_offset + static_cast<float>(entry->m_bearing_x);
+                        if (draw_x >= gutter_w) {
+                            m_commands.m_mono_glyphs.push_back(uyawa::render::GlyphCmd{
+                                draw_x,
+                                baseline - sg.m_y_offset - static_cast<float>(entry->m_bearing_y),
+                                entry->m_x, entry->m_y, entry->m_width, entry->m_height,
+                                blame_col});
+                        }
+                    }
+                    bx += sg.m_x_advance;
+                }
+            }
+        }
+
+        // Draw every caret landing on this row.
+        if (line_range) {
+            for (const auto &sel : m_bus.Selections().Selections()) {
+                if (sel.m_head < line_range->m_start || sel.m_head > line_range->m_end) {
+                    continue;
+                }
+                const auto local_col = sel.m_head - line_range->m_start;
+                float cx = (gutter_w + pad_left) - m_scroll_x;
+                for (const auto &sg : shaped.m_glyphs) {
+                    if (sg.m_cluster_byte >= local_col) {
+                        break;
+                    }
+                    cx += sg.m_x_advance;
+                }
+                if (cx >= gutter_w) {
+                    const bool vim_block =
+                        m_config.m_vim_mode && m_vim_state == VimModeState::NORMAL;
+                    const float cw = vim_block ? std::max(6.0F, metrics.m_cell_width) : 2.0F;
+                    const auto ccol =
+                        vim_block ? uyawa::render::ColorRgba::FromRgb24(theme.m_ui.m_accent, 140U)
+                                  : caret_col;
+                    m_commands.m_rects.push_back(
+                        uyawa::render::RectCmd{cx, row_y + 2.0F, cw, line_h - 4.0F, 0.0F, ccol});
+                    if (sel == m_bus.Selections().Primary()) {
+                        m_ime.UpdateCaretRect(
+                            this, wxRect(static_cast<int>(cx), static_cast<int>(row_y), 2,
+                                         static_cast<int>(line_h)));
+                    }
+                }
+            }
+        }
+    }
+
+    // Right-hand interactive Code Minimap (toggleable via View -> Show Minimap).
+    if (!mm_rect.IsEmpty()) {
+        m_commands.m_rects.push_back(uyawa::render::RectCmd{
+            static_cast<float>(mm_rect.GetLeft()), 0.0F, static_cast<float>(mm_rect.GetWidth()),
+            static_cast<float>(mm_rect.GetHeight()), 0.0F,
+            uyawa::render::ColorRgba::FromRgb24(theme.m_ui.m_surface, 235U)});
+        m_commands.m_rects.push_back(uyawa::render::RectCmd{
+            static_cast<float>(mm_rect.GetLeft()), 0.0F, 1.0F,
+            static_cast<float>(mm_rect.GetHeight()), 0.0F,
+            uyawa::render::ColorRgba::FromRgb24(theme.m_ui.m_border_strong, 165U)});
+
+        const auto mm_rows =
+            std::min<std::size_t>(total_lines, static_cast<std::size_t>(mm_rect.GetHeight() / 3));
+        const std::uint64_t cur_ver = m_bus.Buffer().Version();
+        if (m_minimap_cache_version != cur_ver || m_minimap_cache_rows != mm_rows) {
+            m_minimap_cache_version = cur_ver;
+            m_minimap_cache_rows = mm_rows;
+            m_minimap_cache.resize(mm_rows);
+            const double step =
+                (mm_rows > 0U && total_lines > mm_rows)
+                    ? (static_cast<double>(total_lines) / static_cast<double>(mm_rows))
+                    : 1.0;
+            for (std::size_t i = 0U; i < mm_rows; ++i) {
+                const auto line_idx = std::min<uyawa::core::LineIndex>(
+                    total_lines > 0U ? total_lines - 1U : 0U,
+                    static_cast<uyawa::core::LineIndex>(static_cast<double>(i) * step));
+                const auto ltxt = m_bus.Buffer().LineText(line_idx).value_or(std::string{});
+                std::size_t lead = 0U;
+                while (lead < ltxt.size() && (ltxt[lead] == ' ' || ltxt[lead] == '\t')) {
+                    ++lead;
+                }
+                m_minimap_cache[i] = MinimapSample{
+                    static_cast<std::uint16_t>(std::min<std::size_t>(lead, 200U)),
+                    static_cast<std::uint16_t>(std::min<std::size_t>(ltxt.size() - lead, 200U)),
+                };
+            }
+        }
+        const auto bar_col = uyawa::render::ColorRgba::FromRgb24(theme.m_ui.m_text_muted, 115U);
+        const float mm_inner_w = static_cast<float>(mm_rect.GetWidth() - FromDIP(12));
+        for (std::size_t i = 0U; i < m_minimap_cache.size(); ++i) {
+            const auto sample = m_minimap_cache[i];
+            if (sample.m_len > 0U) {
+                const float bx =
+                    static_cast<float>(mm_rect.GetLeft() + FromDIP(6)) +
+                    std::min(mm_inner_w * 0.5F, static_cast<float>(sample.m_indent) * 0.7F);
+                const float bw =
+                    std::clamp(static_cast<float>(sample.m_len) * 0.85F, 4.0F,
+                               static_cast<float>(mm_rect.GetRight() - FromDIP(6)) - bx);
+                if (bw > 1.0F) {
+                    m_commands.m_rects.push_back(uyawa::render::RectCmd{
+                        bx, static_cast<float>(i * 3U) + 2.0F, bw, 1.5F, 0.0F, bar_col});
+                }
+            }
+        }
+
+        // Translucent viewport slider aligned 1:1 with rendered minimap content.
+        const auto sb_mm = ComputeScrollbarGeometry(
+            wxSize(static_cast<int>(vp.m_width), static_cast<int>(vp.m_height)));
+        const float mm_content_h = std::max(16.0F, static_cast<float>(mm_rows * 3U));
+        const float doc_h = pad_top + (static_cast<float>(total_vrows) * line_h) + line_h;
+        const float vis_frac =
+            std::clamp(static_cast<float>(vp.m_height) / std::max(1.0F, doc_h), 0.05F, 1.0F);
+        const float scroll_frac = (sb_mm.m_visible && sb_mm.m_max_scroll > 0.0F)
+                                      ? std::clamp(m_scroll_y / sb_mm.m_max_scroll, 0.0F, 1.0F)
+                                      : 0.0F;
+        const float slider_h = std::clamp(mm_content_h * vis_frac, 14.0F, mm_content_h);
+        const float slider_y = scroll_frac * std::max(0.0F, mm_content_h - slider_h);
+        m_commands.m_rects.push_back(uyawa::render::RectCmd{
+            static_cast<float>(mm_rect.GetLeft()) + 1.0F, slider_y,
+            static_cast<float>(mm_rect.GetWidth()) - 1.0F, slider_h, 0.0F,
+            uyawa::render::ColorRgba::FromRgb24(
+                theme.m_ui.m_accent, (m_hover_minimap || m_dragging_minimap) ? 55U : 32U)});
+    }
+
+    // Interactive MDL Vertical Scrollbar (track hover + draggable thumb).
+    const auto sb = ComputeScrollbarGeometry(
+        wxSize(static_cast<int>(vp.m_width), static_cast<int>(vp.m_height)));
+    if (sb.m_visible) {
+        if (m_hover_scrollbar || m_dragging_scrollbar) {
+            m_commands.m_rects.push_back(uyawa::render::RectCmd{
+                static_cast<float>(sb.m_track.GetLeft()), 0.0F,
+                static_cast<float>(sb.m_track.GetWidth()),
+                static_cast<float>(sb.m_track.GetHeight()), 0.0F,
+                uyawa::render::ColorRgba::FromRgb24(theme.m_ui.m_surface, 160U)});
+        }
+
+        const bool active = m_hover_scrollbar || m_dragging_scrollbar;
+        const float sb_w = static_cast<float>(FromDIP(active ? 10 : 8));
+        const float sb_x = static_cast<float>(vp.m_width) - sb_w - 2.0F;
+        const auto thumb_col = m_dragging_scrollbar
+                                   ? uyawa::render::ColorRgba::FromRgb24(theme.m_ui.m_accent, 230U)
+                                   : uyawa::render::ColorRgba::FromRgb24(theme.m_ui.m_border_strong,
+                                                                         active ? 235U : 175U);
+        m_commands.m_rects.push_back(uyawa::render::RectCmd{
+            sb_x, static_cast<float>(sb.m_thumb.GetTop()), sb_w,
+            static_cast<float>(sb.m_thumb.GetHeight()),
+            static_cast<float>(FromDIP(uyawa::theme::radius::XS)), thumb_col});
+    }
+
+    // Interactive MDL Horizontal Scrollbar when lines exceed viewport width.
+    const auto hsb = ComputeHScrollbarGeometry(
+        wxSize(static_cast<int>(vp.m_width), static_cast<int>(vp.m_height)));
+    if (hsb.m_visible) {
+        const bool active = m_hover_hscrollbar || m_dragging_hscrollbar;
+        const float h_px = static_cast<float>(FromDIP(active ? 9 : 7));
+        const float hy = static_cast<float>(vp.m_height) - h_px - 2.0F;
+        const auto hcol = m_dragging_hscrollbar
+                              ? uyawa::render::ColorRgba::FromRgb24(theme.m_ui.m_accent, 230U)
+                              : uyawa::render::ColorRgba::FromRgb24(theme.m_ui.m_border_strong,
+                                                                    active ? 235U : 175U);
+        m_commands.m_rects.push_back(
+            uyawa::render::RectCmd{static_cast<float>(hsb.m_thumb.GetLeft()), hy,
+                                   static_cast<float>(hsb.m_thumb.GetWidth()), h_px,
+                                   static_cast<float>(FromDIP(uyawa::theme::radius::XS)), hcol});
+    }
+}
+
+void EditorCanvas::BlitFramebufferToBitmap() {
+    const auto sz = m_backend.Size();
+    if (sz.m_width == 0U || sz.m_height == 0U) {
+        return;
+    }
+    if (!m_blit_bitmap.IsOk() ||
+        static_cast<std::uint32_t>(m_blit_bitmap.GetWidth()) != sz.m_width ||
+        static_cast<std::uint32_t>(m_blit_bitmap.GetHeight()) != sz.m_height) {
+        m_blit_bitmap.Create(static_cast<int>(sz.m_width), static_cast<int>(sz.m_height), 24);
+    }
+
+    wxNativePixelData data(m_blit_bitmap);
+    if (!data) {
+        return;
+    }
+
+    const auto fb = m_backend.FramebufferBgra();
+    wxNativePixelData::Iterator p(data);
+    for (std::uint32_t y = 0U; y < sz.m_height; ++y) {
+        wxNativePixelData::Iterator row_start = p;
+        const auto *src = fb.data() + (static_cast<std::size_t>(y) * sz.m_width);
+        for (std::uint32_t x = 0U; x < sz.m_width; ++x) {
+            const std::uint32_t bgra = src[x];
+            p.Red() = static_cast<unsigned char>((bgra >> 16U) & 0xFFU);
+            p.Green() = static_cast<unsigned char>((bgra >> 8U) & 0xFFU);
+            p.Blue() = static_cast<unsigned char>(bgra & 0xFFU);
+            ++p;
+        }
+        p = row_start;
+        p.OffsetY(data, 1);
+    }
+}
+
+void EditorCanvas::OnPaint(wxPaintEvent & /*evt*/) {
+#ifndef _WIN32
+    if (m_gl_surface != nullptr && m_gl_surface->IsShown()) {
+        // GPU surface owns rendering; never run CPU fallback or mutate atlas dirty strips here.
+        wxPaintDC dc(this);
+        return;
+    }
+#endif
+    wxAutoBufferedPaintDC dc(this);
+    const wxSize client = GetClientSize();
+    if (client.GetWidth() <= 0 || client.GetHeight() <= 0) {
+        return;
+    }
+
+    const uyawa::render::ViewportSize vp{static_cast<std::uint32_t>(client.GetWidth()),
+                                         static_cast<std::uint32_t>(client.GetHeight())};
+    m_backend.MarkAllDirty();
+    m_backend.BeginFrame(vp);
+    BuildFrameCommands(vp);
+    m_backend.SyncAtlas(m_atlas);
+    m_backend.SubmitCommands(m_commands, m_atlas);
+    m_backend.EndFrame();
+
+    BlitFramebufferToBitmap();
+    if (m_blit_bitmap.IsOk()) {
+        dc.DrawBitmap(m_blit_bitmap, 0, 0, false);
+    }
+}
+
+void EditorCanvas::OnSize(wxSizeEvent &evt) {
+#ifndef _WIN32
+    if (m_gl_surface != nullptr) {
+        m_gl_surface->SetSize(GetClientSize());
+    }
+#endif
+    const auto sb = ComputeScrollbarGeometry(GetClientSize());
+    m_scroll_y = sb.m_visible ? std::clamp(m_scroll_y, 0.0F, sb.m_max_scroll) : 0.0F;
+    m_backend.MarkAllDirty();
+    Refresh(false);
+    evt.Skip();
+}
+
+void EditorCanvas::OnMouseWheel(wxMouseEvent &evt) {
+    if (evt.ShiftDown() || evt.GetWheelAxis() == wxMOUSE_WHEEL_HORIZONTAL) {
+        const float delta =
+            (static_cast<float>(evt.GetWheelRotation()) / static_cast<float>(evt.GetWheelDelta())) *
+            (m_has_font ? m_fonts.PrimaryMetrics().m_cell_width * 6.0F : 48.0F);
+        const auto hsb = ComputeHScrollbarGeometry(GetClientSize());
+        const float max_h = hsb.m_visible ? hsb.m_max_scroll : 0.0F;
+        m_scroll_x = std::clamp(m_scroll_x - delta, 0.0F, max_h);
+        Refresh(false);
+        return;
+    }
+    const float delta =
+        (static_cast<float>(evt.GetWheelRotation()) / static_cast<float>(evt.GetWheelDelta())) *
+        LineHeightPx() * 3.0F;
+    const auto sb = ComputeScrollbarGeometry(GetClientSize());
+    const float max_scroll = sb.m_visible ? sb.m_max_scroll : 0.0F;
+    m_scroll_y = std::clamp(m_scroll_y - delta, 0.0F, max_scroll);
+    Refresh(false);
+}
+
+void EditorCanvas::OnLeftDown(wxMouseEvent &evt) {
+    SetFocus();
+    const wxPoint pt = evt.GetPosition();
+    const auto sb = ComputeScrollbarGeometry(GetClientSize());
+    if (sb.m_visible && sb.m_track.Contains(pt)) {
+        m_dragging_scrollbar = true;
+        m_hover_scrollbar = true;
+        if (sb.m_thumb.Contains(pt)) {
+            m_scrollbar_grab_offset = pt.y - sb.m_thumb.GetTop();
+        } else {
+            m_scrollbar_grab_offset = sb.m_thumb.GetHeight() / 2;
+            ScrollFromThumbTop(pt.y - m_scrollbar_grab_offset, sb);
+        }
+        InputSurface()->CaptureMouse();
+        Refresh(false);
+        return;
+    }
+
+    const auto mm_rect = ComputeMinimapRect(GetClientSize());
+    if (!mm_rect.IsEmpty() && mm_rect.Contains(pt)) {
+        m_dragging_minimap = true;
+        m_hover_minimap = true;
+        ScrollFromMinimapY(pt.y, mm_rect);
+        InputSurface()->CaptureMouse();
+        Refresh(false);
+        return;
+    }
+
+    const auto hsb = ComputeHScrollbarGeometry(GetClientSize());
+    if (hsb.m_visible && hsb.m_track.Contains(pt)) {
+        m_dragging_hscrollbar = true;
+        m_hover_hscrollbar = true;
+        if (hsb.m_thumb.Contains(pt)) {
+            m_hscrollbar_grab_offset = pt.x - hsb.m_thumb.GetLeft();
+        } else {
+            m_hscrollbar_grab_offset = hsb.m_thumb.GetWidth() / 2;
+            ScrollFromHThumbLeft(pt.x - m_hscrollbar_grab_offset, hsb);
+        }
+        InputSurface()->CaptureMouse();
+        Refresh(false);
+        return;
+    }
+
+    // Interactive fold-chevron hit-test inside the gutter.
+    const float gutter_w = GutterWidthPx();
+    if (gutter_w > 0.0F &&
+        static_cast<float>(pt.x) >= (gutter_w - static_cast<float>(FromDIP(24))) &&
+        static_cast<float>(pt.x) < gutter_w) {
+        RefreshFoldAndDiffState();
+        const float pad_top = static_cast<float>(FromDIP(uyawa::theme::space::SM));
+        const float doc_y = std::max(0.0F, static_cast<float>(pt.y) + m_scroll_y - pad_top);
+        const auto total_lines = m_bus.Buffer().LineCount();
+        const auto total_vrows = m_display_map.VisualRowCount(total_lines);
+        const auto vrow = static_cast<uyawa::core::LineIndex>(doc_y / LineHeightPx());
+        if (vrow < total_vrows) {
+            const auto row = m_display_map.VisualRowToBufferLine(vrow, total_lines);
+            if (m_display_map.IsFoldHeader(row) && m_display_map.ToggleFoldAt(row)) {
+                Refresh(false);
+                return;
+            }
+        }
+    }
+
+    const auto offset = HitTestPoint(pt);
+    if (evt.AltDown()) {
+        // Alt+Click adds a simultaneous cursor.
+        m_bus.Selections().Add(uyawa::core::Selection::Caret(offset));
+    } else if (evt.ShiftDown()) {
+        const auto anchor = m_bus.Selections().Primary().m_anchor;
+        m_bus.Selections().SetSingle(uyawa::core::Selection::Span(anchor, offset));
+    } else {
+        m_bus.Selections().SetSingle(uyawa::core::Selection::Caret(offset));
+        m_dragging_selection = true;
+        m_drag_anchor = offset;
+        InputSurface()->CaptureMouse();
+    }
+    NotifyCaret();
+    Refresh(false);
+}
+
+void EditorCanvas::OnLeftDClick(wxMouseEvent &evt) {
+    const wxPoint pt = evt.GetPosition();
+    const auto sb = ComputeScrollbarGeometry(GetClientSize());
+    if (sb.m_visible && sb.m_track.Contains(pt)) {
+        return;
+    }
+    // Interactive fold-chevron hit-test inside the gutter.
+    const float gutter_w = GutterWidthPx();
+    if (gutter_w > 0.0F &&
+        static_cast<float>(pt.x) >= (gutter_w - static_cast<float>(FromDIP(24))) &&
+        static_cast<float>(pt.x) < gutter_w) {
+        RefreshFoldAndDiffState();
+        const float pad_top = static_cast<float>(FromDIP(uyawa::theme::space::SM));
+        const float doc_y = std::max(0.0F, static_cast<float>(pt.y) + m_scroll_y - pad_top);
+        const auto total_lines = m_bus.Buffer().LineCount();
+        const auto total_vrows = m_display_map.VisualRowCount(total_lines);
+        const auto vrow = static_cast<uyawa::core::LineIndex>(doc_y / LineHeightPx());
+        if (vrow < total_vrows) {
+            const auto row = m_display_map.VisualRowToBufferLine(vrow, total_lines);
+            if (m_display_map.IsFoldHeader(row) && m_display_map.ToggleFoldAt(row)) {
+                Refresh(false);
+                return;
+            }
+        }
+    }
+
+    const auto offset = HitTestPoint(pt);
+    const auto word = m_bus.WordRangeAt(offset);
+    m_bus.Selections().SetSingle(uyawa::core::Selection::Span(word.m_start, word.m_end));
+    NotifyCaret();
+    Refresh(false);
+}
+
+void EditorCanvas::OnMouseMove(wxMouseEvent &evt) {
+    const wxPoint pt = evt.GetPosition();
+    const auto sb = ComputeScrollbarGeometry(GetClientSize());
+    const auto hsb = ComputeHScrollbarGeometry(GetClientSize());
+
+    if (m_dragging_scrollbar) {
+        if (!evt.Dragging()) {
+            m_dragging_scrollbar = false;
+            if (InputSurface()->HasCapture()) {
+                InputSurface()->ReleaseMouse();
+            }
+            Refresh(false);
+            return;
+        }
+        ScrollFromThumbTop(pt.y - m_scrollbar_grab_offset, sb);
+        Refresh(false);
+        return;
+    }
+
+    if (m_dragging_hscrollbar) {
+        if (!evt.Dragging()) {
+            m_dragging_hscrollbar = false;
+            if (InputSurface()->HasCapture()) {
+                InputSurface()->ReleaseMouse();
+            }
+            Refresh(false);
+            return;
+        }
+        ScrollFromHThumbLeft(pt.x - m_hscrollbar_grab_offset, hsb);
+        Refresh(false);
+        return;
+    }
+
+    if (m_dragging_selection) {
+        if (!evt.Dragging()) {
+            return;
+        }
+        const auto head = HitTestPoint(pt);
+        m_bus.Selections().SetSingle(uyawa::core::Selection::Span(m_drag_anchor, head));
+        NotifyCaret();
+        Refresh(false);
+        return;
+    }
+
+    if (m_dragging_minimap) {
+        if (!evt.Dragging()) {
+            m_dragging_minimap = false;
+            if (InputSurface()->HasCapture()) {
+                InputSurface()->ReleaseMouse();
+            }
+            Refresh(false);
+            return;
+        }
+        ScrollFromMinimapY(pt.y, ComputeMinimapRect(GetClientSize()));
+        Refresh(false);
+        return;
+    }
+
+    const bool over_sb = sb.m_visible && sb.m_track.Contains(pt);
+    const bool over_hsb = hsb.m_visible && hsb.m_track.Contains(pt);
+    const auto mm_rect = ComputeMinimapRect(GetClientSize());
+    const bool over_mm = !mm_rect.IsEmpty() && mm_rect.Contains(pt);
+    const bool over_gutter = GutterWidthPx() > 0.0F && static_cast<float>(pt.x) < GutterWidthPx();
+    InputSurface()->SetCursor(
+        wxCursor((over_sb || over_hsb || over_mm || over_gutter) ? wxCURSOR_HAND : wxCURSOR_IBEAM));
+    if (over_sb != m_hover_scrollbar || over_hsb != m_hover_hscrollbar ||
+        over_mm != m_hover_minimap || over_gutter != m_hover_gutter) {
+        m_hover_scrollbar = over_sb;
+        m_hover_hscrollbar = over_hsb;
+        m_hover_minimap = over_mm;
+        m_hover_gutter = over_gutter;
+        Refresh(false);
+    }
+
+    // Inline virtual-text diagnostics replace floating mouse-hover diagnostic popups.
+    if (!m_last_diag_tooltip.empty()) {
+        m_last_diag_tooltip.clear();
+        InputSurface()->UnsetToolTip();
+    }
+}
+
+void EditorCanvas::OnMouseLeave(wxMouseEvent & /*evt*/) {
+    if ((m_hover_scrollbar || m_hover_hscrollbar || m_hover_gutter) && !m_dragging_scrollbar &&
+        !m_dragging_hscrollbar) {
+        m_hover_scrollbar = false;
+        m_hover_hscrollbar = false;
+        m_hover_gutter = false;
+        InputSurface()->SetCursor(wxCursor(wxCURSOR_IBEAM));
+        Refresh(false);
+    }
+}
+
+void EditorCanvas::OnLeftUp(wxMouseEvent & /*evt*/) {
+    bool needs_refresh = false;
+    if (m_dragging_scrollbar) {
+        m_dragging_scrollbar = false;
+        needs_refresh = true;
+    }
+    if (m_dragging_hscrollbar) {
+        m_dragging_hscrollbar = false;
+        needs_refresh = true;
+    }
+    if (m_dragging_minimap) {
+        m_dragging_minimap = false;
+        needs_refresh = true;
+    }
+    if (m_dragging_selection) {
+        m_dragging_selection = false;
+    }
+    if (InputSurface()->HasCapture()) {
+        InputSurface()->ReleaseMouse();
+    }
+    if (needs_refresh) {
+        Refresh(false);
+    }
+}
+
+void EditorCanvas::OnKeyDown(wxKeyEvent &evt) {
+    using uyawa::core::CommandId;
+    using uyawa::core::CommandPayload;
+    using uyawa::core::SelectionMoveMode;
+
+    const int key = evt.GetKeyCode();
+    const auto move_mode = evt.ShiftDown() ? SelectionMoveMode::EXTEND : SelectionMoveMode::MOVE;
+
+    if (m_config.m_vim_mode && key == WXK_ESCAPE) {
+        m_vim_state = VimModeState::NORMAL;
+        m_vim_pending_op = '\0';
+        const auto head = m_bus.Selections().Primary().m_head;
+        m_bus.Selections().SetSingle(uyawa::core::Selection::Caret(head));
+        NotifyCaret();
+        Refresh(false);
+        return;
+    }
+
+    if (evt.ControlDown()) {
+        if (m_config.m_vim_mode && m_vim_state == VimModeState::NORMAL && key == 'R') {
+            (void)m_bus.Dispatch(CommandId::REDO);
+            EnsurePrimaryCaretVisible();
+            NotifyCaret();
+            Refresh(false);
+            return;
+        }
+        if (key == 'A') {
+            (void)m_bus.Dispatch(CommandId::SELECT_ALL);
+        } else if (key == 'D') {
+            (void)m_bus.Dispatch(CommandId::SELECT_NEXT_OCCURRENCE);
+        } else if (key == 'C') {
+            CopyToClipboard();
+            return;
+        } else if (key == 'X') {
+            CopyToClipboard();
+            (void)m_bus.Dispatch(CommandId::ERASE_BACKWARD);
+        } else if (key == 'V') {
+            PasteFromClipboard();
+        } else if (key == 'Z') {
+            (void)m_bus.Dispatch(evt.ShiftDown() ? CommandId::REDO : CommandId::UNDO);
+        } else if (key == 'Y') {
+            (void)m_bus.Dispatch(CommandId::REDO);
+        } else if (key == '/') {
+            ToggleLineComment();
+            return;
+        } else {
+            evt.Skip();
+            return;
+        }
+        EnsurePrimaryCaretVisible();
+        NotifyCaret();
+        Refresh(false);
+        return;
+    }
+
+    if (evt.AltDown() && !evt.ControlDown()) {
+        if (key == WXK_UP) {
+            MoveLineUp();
+            return;
+        }
+        if (key == WXK_DOWN) {
+            MoveLineDown();
+            return;
+        }
+    }
+
+    switch (key) {
+        case WXK_BACK:
+            (void)m_bus.Dispatch(CommandId::ERASE_BACKWARD);
+            break;
+        case WXK_DELETE:
+            (void)m_bus.Dispatch(CommandId::ERASE_FORWARD);
+            break;
+        case WXK_LEFT:
+            (void)m_bus.Dispatch(CommandId::MOVE_LEFT, CommandPayload{.m_move_mode = move_mode});
+            break;
+        case WXK_RIGHT:
+            (void)m_bus.Dispatch(CommandId::MOVE_RIGHT, CommandPayload{.m_move_mode = move_mode});
+            break;
+        case WXK_UP:
+            (void)m_bus.Dispatch(CommandId::MOVE_UP, CommandPayload{.m_move_mode = move_mode});
+            break;
+        case WXK_DOWN:
+            (void)m_bus.Dispatch(CommandId::MOVE_DOWN, CommandPayload{.m_move_mode = move_mode});
+            break;
+        case WXK_HOME:
+            (void)m_bus.Dispatch(CommandId::MOVE_LINE_START,
+                                 CommandPayload{.m_move_mode = move_mode});
+            break;
+        case WXK_END:
+            (void)m_bus.Dispatch(CommandId::MOVE_LINE_END,
+                                 CommandPayload{.m_move_mode = move_mode});
+            break;
+        case WXK_TAB: {
+            const std::string indent =
+                m_config.m_insert_spaces ? std::string(m_config.m_tab_width, ' ') : "\t";
+            (void)m_bus.Dispatch(CommandId::INSERT_TEXT, CommandPayload{.m_text = indent});
+            break;
+        }
+        case WXK_RETURN:
+        case WXK_NUMPAD_ENTER: {
+            std::string insert_str = "\n";
+            if (const auto pt = m_bus.Buffer().ByteToPoint(m_bus.Selections().Primary().m_head);
+                m_language != uyawa::syntax::LanguageId::CSS && pt) {
+                const std::string line = m_bus.Buffer().LineText(pt->m_row).value_or(std::string{});
+                std::size_t ws = 0U;
+                while (ws < line.size() && (line[ws] == ' ' || line[ws] == '\t')) {
+                    ++ws;
+                }
+                std::string leading = line.substr(0U, ws);
+                const std::size_t upto = std::min<std::size_t>(line.size(), pt->m_column);
+                std::string_view before_caret = std::string_view(line).substr(0U, upto);
+                while (!before_caret.empty() &&
+                       (before_caret.back() == ' ' || before_caret.back() == '\t')) {
+                    before_caret.remove_suffix(1U);
+                }
+
+                bool increase_indent = false;
+                if (!before_caret.empty()) {
+                    const char last = before_caret.back();
+                    if (last == '{' || last == '[' ||
+                        (m_language == uyawa::syntax::LanguageId::PYTHON && last == ':')) {
+                        increase_indent = true;
+                    } else if ((m_language == uyawa::syntax::LanguageId::HTML ||
+                                m_language == uyawa::syntax::LanguageId::MARKDOWN) &&
+                               last == '>' && !before_caret.ends_with("/>")) {
+                        // Indent only for an unclosed non-void opening HTML tag (siblings stay
+                        // aligned).
+                        const auto lt = before_caret.rfind('<');
+                        if (lt != std::string_view::npos && lt + 1U < before_caret.size() &&
+                            before_caret[lt + 1U] != '/' && before_caret[lt + 1U] != '!') {
+                            std::size_t te = lt + 1U;
+                            while (
+                                te < before_caret.size() &&
+                                (std::isalnum(static_cast<unsigned char>(before_caret[te])) != 0 ||
+                                 before_caret[te] == '-' || before_caret[te] == ':')) {
+                                ++te;
+                            }
+                            std::string tag(before_caret.substr(lt + 1U, te - (lt + 1U)));
+                            for (char &tc : tag) {
+                                tc =
+                                    static_cast<char>(std::tolower(static_cast<unsigned char>(tc)));
+                            }
+                            constexpr std::array<std::string_view, 14> kVoidTags{{
+                                "area",
+                                "base",
+                                "br",
+                                "col",
+                                "embed",
+                                "hr",
+                                "img",
+                                "input",
+                                "link",
+                                "meta",
+                                "param",
+                                "source",
+                                "track",
+                                "wbr",
+                            }};
+                            const bool is_void = std::find(kVoidTags.begin(), kVoidTags.end(),
+                                                           tag) != kVoidTags.end();
+                            const std::string close_tag = "</" + tag + ">";
+                            const bool closed_inline =
+                                before_caret.find(close_tag, lt) != std::string_view::npos;
+                            if (!tag.empty() && !is_void && !closed_inline) {
+                                increase_indent = true;
+                            }
+                        }
+                    }
+                }
+                insert_str += leading;
+                if (increase_indent) {
+                    insert_str +=
+                        m_config.m_insert_spaces ? std::string(m_config.m_tab_width, ' ') : "\t";
+                }
+            }
+            (void)m_bus.Dispatch(CommandId::INSERT_TEXT, CommandPayload{.m_text = insert_str});
+            break;
+        }
+        default:
+            evt.Skip();
+            return;
+    }
+
+    EnsurePrimaryCaretVisible();
+    NotifyCaret();
+    Refresh(false);
+}
+
+bool EditorCanvas::HandleVimNormalChar(char ch) {
+    using uyawa::core::CommandId;
+    using uyawa::core::CommandPayload;
+    using uyawa::core::SelectionMoveMode;
+
+    const auto mode =
+        (m_vim_state == VimModeState::VISUAL) ? SelectionMoveMode::EXTEND : SelectionMoveMode::MOVE;
+
+    if (m_vim_pending_op == 'g') {
+        m_vim_pending_op = '\0';
+        if (ch == 'g') {
+            GoToLineColumn(1U, 1U);
+            return true;
+        }
+        return true;
+    }
+    if (m_vim_pending_op == 'd') {
+        m_vim_pending_op = '\0';
+        if (ch == 'd') {
+            const auto pt = m_bus.Buffer().ByteToPoint(m_bus.Selections().Primary().m_head);
+            if (pt) {
+                if (const auto r = m_bus.Buffer().LineByteRange(pt->m_row); r) {
+                    const auto end = std::min(m_bus.Buffer().ByteLength(), r->m_end + 1U);
+                    m_bus.Selections().SetSingle(uyawa::core::Selection::Span(r->m_start, end));
+                    CopyToClipboard();
+                    (void)m_bus.Dispatch(CommandId::ERASE_BACKWARD);
+                }
+            }
+        }
+        return true;
+    }
+    if (m_vim_pending_op == 'y') {
+        m_vim_pending_op = '\0';
+        if (ch == 'y') {
+            const auto pt = m_bus.Buffer().ByteToPoint(m_bus.Selections().Primary().m_head);
+            if (pt) {
+                if (const auto r = m_bus.Buffer().LineByteRange(pt->m_row); r) {
+                    const auto old_head = m_bus.Selections().Primary().m_head;
+                    m_bus.Selections().SetSingle(
+                        uyawa::core::Selection::Span(r->m_start, r->m_end));
+                    CopyToClipboard();
+                    m_bus.Selections().SetSingle(uyawa::core::Selection::Caret(old_head));
+                }
+            }
+        }
+        return true;
+    }
+
+    switch (ch) {
+        case 'h':
+            (void)m_bus.Dispatch(CommandId::MOVE_LEFT, CommandPayload{.m_move_mode = mode});
+            return true;
+        case 'j':
+            (void)m_bus.Dispatch(CommandId::MOVE_DOWN, CommandPayload{.m_move_mode = mode});
+            return true;
+        case 'k':
+            (void)m_bus.Dispatch(CommandId::MOVE_UP, CommandPayload{.m_move_mode = mode});
+            return true;
+        case 'l':
+            (void)m_bus.Dispatch(CommandId::MOVE_RIGHT, CommandPayload{.m_move_mode = mode});
+            return true;
+        case 'w': {
+            const auto &buf = m_bus.Buffer();
+            const auto len = buf.ByteLength();
+            const auto primary = m_bus.Selections().Primary();
+            auto pos = primary.m_head;
+            if (const auto full = buf.SliceText(uyawa::core::ByteRange{0U, len}); full) {
+                const auto is_word = [](char c) {
+                    const auto uc = static_cast<unsigned char>(c);
+                    return std::isalnum(uc) != 0 || c == '_';
+                };
+                if (pos < len) {
+                    const bool started_word = is_word((*full)[pos]);
+                    while (pos < len && is_word((*full)[pos]) == started_word &&
+                           std::isspace(static_cast<unsigned char>((*full)[pos])) == 0) {
+                        ++pos;
+                    }
+                    while (pos < len &&
+                           std::isspace(static_cast<unsigned char>((*full)[pos])) != 0) {
+                        ++pos;
+                    }
+                }
+            }
+            if (mode == SelectionMoveMode::EXTEND) {
+                m_bus.Selections().SetSingle(uyawa::core::Selection::Span(primary.m_anchor, pos));
+            } else {
+                m_bus.Selections().SetSingle(uyawa::core::Selection::Caret(pos));
+            }
+            return true;
+        }
+        case 'b': {
+            const auto &buf = m_bus.Buffer();
+            const auto len = buf.ByteLength();
+            const auto primary = m_bus.Selections().Primary();
+            auto pos = primary.m_head;
+            if (const auto full = buf.SliceText(uyawa::core::ByteRange{0U, len}); full) {
+                const auto is_word = [](char c) {
+                    const auto uc = static_cast<unsigned char>(c);
+                    return std::isalnum(uc) != 0 || c == '_';
+                };
+                if (pos > 0U) {
+                    --pos;
+                    while (pos > 0U &&
+                           std::isspace(static_cast<unsigned char>((*full)[pos])) != 0) {
+                        --pos;
+                    }
+                    const bool in_word = is_word((*full)[pos]);
+                    while (pos > 0U && is_word((*full)[pos - 1U]) == in_word &&
+                           std::isspace(static_cast<unsigned char>((*full)[pos - 1U])) == 0) {
+                        --pos;
+                    }
+                }
+            }
+            if (mode == SelectionMoveMode::EXTEND) {
+                m_bus.Selections().SetSingle(uyawa::core::Selection::Span(primary.m_anchor, pos));
+            } else {
+                m_bus.Selections().SetSingle(uyawa::core::Selection::Caret(pos));
+            }
+            return true;
+        }
+        case '0':
+        case '^':
+            (void)m_bus.Dispatch(CommandId::MOVE_LINE_START, CommandPayload{.m_move_mode = mode});
+            return true;
+        case '$':
+            (void)m_bus.Dispatch(CommandId::MOVE_LINE_END, CommandPayload{.m_move_mode = mode});
+            return true;
+        case 'G':
+            GoToLineColumn(static_cast<std::uint32_t>(m_bus.Buffer().LineCount()), 1U);
+            return true;
+        case 'g':
+        case 'd':
+        case 'y':
+            m_vim_pending_op = ch;
+            return true;
+        case 'i':
+            m_vim_state = VimModeState::INSERT;
+            return true;
+        case 'a':
+            (void)m_bus.Dispatch(CommandId::MOVE_RIGHT,
+                                 CommandPayload{.m_move_mode = SelectionMoveMode::MOVE});
+            m_vim_state = VimModeState::INSERT;
+            return true;
+        case 'I':
+            (void)m_bus.Dispatch(CommandId::MOVE_LINE_START,
+                                 CommandPayload{.m_move_mode = SelectionMoveMode::MOVE});
+            m_vim_state = VimModeState::INSERT;
+            return true;
+        case 'A':
+            (void)m_bus.Dispatch(CommandId::MOVE_LINE_END,
+                                 CommandPayload{.m_move_mode = SelectionMoveMode::MOVE});
+            m_vim_state = VimModeState::INSERT;
+            return true;
+        case 'o':
+            (void)m_bus.Dispatch(CommandId::MOVE_LINE_END,
+                                 CommandPayload{.m_move_mode = SelectionMoveMode::MOVE});
+            (void)m_bus.Dispatch(CommandId::INSERT_TEXT, CommandPayload{.m_text = "\n"});
+            m_vim_state = VimModeState::INSERT;
+            return true;
+        case 'O':
+            (void)m_bus.Dispatch(CommandId::MOVE_LINE_START,
+                                 CommandPayload{.m_move_mode = SelectionMoveMode::MOVE});
+            (void)m_bus.Dispatch(CommandId::INSERT_TEXT, CommandPayload{.m_text = "\n"});
+            (void)m_bus.Dispatch(CommandId::MOVE_UP,
+                                 CommandPayload{.m_move_mode = SelectionMoveMode::MOVE});
+            m_vim_state = VimModeState::INSERT;
+            return true;
+        case 'v':
+            m_vim_state =
+                (m_vim_state == VimModeState::VISUAL) ? VimModeState::NORMAL : VimModeState::VISUAL;
+            return true;
+        case 'x':
+            (void)m_bus.Dispatch(CommandId::ERASE_FORWARD);
+            return true;
+        case 'p':
+            PasteFromClipboard();
+            return true;
+        case 'u':
+            (void)m_bus.Dispatch(CommandId::UNDO);
+            return true;
+        default:
+            return true;
+    }
+}
+
+void EditorCanvas::OnChar(wxKeyEvent &evt) {
+    const wxChar ch = evt.GetUnicodeKey();
+    if (ch == WXK_NONE || evt.ControlDown() || evt.AltDown()) {
+        evt.Skip();
+        return;
+    }
+    if (m_config.m_vim_mode && m_vim_state != VimModeState::INSERT) {
+        if (ch >= 0x20 && ch < 0x7F && HandleVimNormalChar(static_cast<char>(ch))) {
+            EnsurePrimaryCaretVisible();
+            NotifyCaret();
+            Refresh(false);
+        }
+        return;
+    }
+    if (ch == '\r' || ch == '\n') {
+        (void)m_bus.Dispatch(uyawa::core::CommandId::INSERT_TEXT,
+                             uyawa::core::CommandPayload{.m_text = "\n"});
+        EnsurePrimaryCaretVisible();
+        NotifyCaret();
+        Refresh(false);
+        return;
+    }
+    if (ch >= 0x20) {
+        const wxString str(ch);
+        const auto utf8 = str.utf8_string();
+        (void)m_bus.Dispatch(uyawa::core::CommandId::INSERT_AUTO_PAIR,
+                             uyawa::core::CommandPayload{.m_text = utf8});
+        EnsurePrimaryCaretVisible();
+        NotifyCaret();
+        Refresh(false);
+    }
+}
+
+}  // namespace uyawa::ui

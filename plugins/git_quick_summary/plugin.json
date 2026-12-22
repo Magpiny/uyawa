@@ -1,0 +1,9 @@
+{
+  "id": "dev.magpiny.uyawa.git_quick_summary",
+  "name": "Git Quick Summary",
+  "version": "1.0.0",
+  "description": "Reports active Git branch, HEAD commit SHA, and modified file count.",
+  "kind": "native",
+  "entry": "libuyawa_plugin_git_quick_summary.so",
+  "capabilities": ["register_command", "status_widget"]
+}

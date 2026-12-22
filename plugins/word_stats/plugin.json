@@ -1,0 +1,9 @@
+{
+  "id": "dev.magpiny.uyawa.word_stats",
+  "name": "Word & Reading-Time Stats",
+  "version": "1.0.0",
+  "description": "Reports line, word, character, and estimated reading-time statistics for files.",
+  "kind": "native",
+  "entry": "libuyawa_plugin_word_stats.so",
+  "capabilities": ["read_buffer", "register_command", "status_widget"]
+}

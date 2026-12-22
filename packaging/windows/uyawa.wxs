@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+      Name="Uyawa Code Editor"
+      Manufacturer="Magpiny"
+      Version="1.0.0.0"
+      UpgradeCode="8A7F42D1-6E3B-4C91-9B12-55C3E8D14A90"
+      Scope="perMachine">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Uyawa is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="UyawaIcon.ico" SourceFile="packaging\windows\uyawa.ico" />
+    <Property Id="ARPPRODUCTICON" Value="UyawaIcon.ico" />
+
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="INSTALLFOLDER" Name="Uyawa" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="Uyawa" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="UyawaComponents" Directory="INSTALLFOLDER">
+      <Component Id="UyawaExecutable" Guid="D1B2C3E4-19A0-4821-B7D1-901F2E3D4C5A">
+        <File Id="UyawaExe" Source="$(var.BuildDir)\uyawa.exe" KeyPath="yes" />
+        <Environment Id="PATH" Name="PATH" Value="[INSTALLFOLDER]" Permanent="no" Part="last" Action="set" System="yes" />
+        <Shortcut Id="StartMenuShortcut"
+                  Directory="ApplicationProgramsFolder"
+                  Name="Uyawa"
+                  Description="Fast, lightweight text and code editor"
+                  Icon="UyawaIcon.ico"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Advertise="no" />
+      </Component>
+      <Component Id="UyawaLicense" Guid="E2C3D4F5-20B1-4932-C8E2-A1203F4E5D6B">
+        <File Id="LicenseFile" Source="LICENSE" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="Uyawa Code Editor" Level="1">
+      <ComponentGroupRef Id="UyawaComponents" />
+      <Files Directory="INSTALLFOLDER" Include="assets\**" />
+      <Files Directory="INSTALLFOLDER" Include="po\**" />
+    </Feature>
+  </Package>
+</Wix>

@@ -1,0 +1,9 @@
+{
+  "id": "dev.magpiny.uyawa.todo_scanner",
+  "name": "TODO & FIXME Scanner",
+  "version": "1.0.0",
+  "description": "Scans source files for TODO, FIXME, and HACK annotations and logs locations.",
+  "kind": "native",
+  "entry": "libuyawa_plugin_todo_scanner.so",
+  "capabilities": ["read_buffer", "register_command", "diagnostics"]
+}

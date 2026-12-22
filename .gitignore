@@ -1,0 +1,30 @@
+# Build outputs
+build/
+out/
+cmake-build-*/
+site/
+
+# IDE & Editor metadata
+.vscode/
+.idea/
+.cache/
+.directory
+compile_commands.json
+
+# Portable runtime data created during local testing
+uyawa_data/
+uyawa.portable
+
+# Fetched third-party build trees
+libs/*/
+!libs/README.md
+
+# Packaging artifacts
+*.deb
+*.AppImage
+*.msi
+*.zip
+*.tar.gz
+*.pkg.tar.zst
+
+UYAWA_SPECIFICATION.md
