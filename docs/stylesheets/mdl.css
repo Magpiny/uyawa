@@ -1,0 +1,206 @@
+/* ==========================================================================
+   Uyawa Documentation — Magpiny Design Language (MDL v2.0)
+   Palette derived directly from the Uyawa app icon (#101020, #203050, #50a0f0, #e0e0f0)
+   ========================================================================== */
+
+:root {
+  --uyawa-ink-deep: #101320;
+  --uyawa-surface: #151a2d;
+  --uyawa-surface-elev: #1b223a;
+  --uyawa-border: #263152;
+  --uyawa-accent: #58a6f5;
+  --uyawa-accent-soft: rgba(88, 166, 245, 0.14);
+  --uyawa-accent-strong: #72bcff;
+  --uyawa-text: #e4e8f5;
+  --uyawa-text-muted: #9aa7c7;
+}
+
+/* Dark Mode (Default — Uyawa App Icon Midnight Indigo & Sky Blue) */
+[data-md-color-scheme="slate"] {
+  --md-default-bg-color: var(--uyawa-ink-deep);
+  --md-default-fg-color: var(--uyawa-text);
+  --md-default-fg-color--light: var(--uyawa-text-muted);
+  --md-default-fg-color--lighter: #6f7da3;
+  --md-default-fg-color--lightest: var(--uyawa-border);
+  --md-primary-fg-color: #141a2e;
+  --md-primary-fg-color--light: #1e2845;
+  --md-primary-fg-color--dark: #0d111e;
+  --md-primary-bg-color: var(--uyawa-text);
+  --md-accent-fg-color: var(--uyawa-accent);
+  --md-accent-fg-color--transparent: var(--uyawa-accent-soft);
+  --md-typeset-a-color: var(--uyawa-accent);
+  --md-code-bg-color: var(--uyawa-surface);
+  --md-code-fg-color: #dfe6fb;
+  --md-footer-bg-color: #0d101b;
+  --md-footer-bg-color--dark: #0a0c15;
+}
+
+/* Light Mode (Calm MDL Light Surface with Icon Indigo & Sky Blue) */
+[data-md-color-scheme="default"] {
+  --md-default-bg-color: #f4f6fb;
+  --md-default-fg-color: #161c2e;
+  --md-default-fg-color--light: #4a5778;
+  --md-default-fg-color--lighter: #7b88a8;
+  --md-default-fg-color--lightest: #d9e0f0;
+  --md-primary-fg-color: #162038;
+  --md-primary-fg-color--light: #203050;
+  --md-primary-fg-color--dark: #101320;
+  --md-accent-fg-color: #2f7de1;
+  --md-typeset-a-color: #2568c7;
+  --md-code-bg-color: #e9eef8;
+  --md-footer-bg-color: #141a2e;
+  --md-footer-bg-color--dark: #0f1322;
+}
+
+/* Header & Uyawa App Icon Logo */
+.md-header {
+  border-bottom: 1px solid rgba(96, 176, 240, 0.16);
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.18);
+}
+
+.md-header__button.md-logo {
+  padding: 0.25rem;
+  margin-right: 0.25rem;
+}
+
+.md-header__button.md-logo img,
+.md-header__button.md-logo svg {
+  height: 1.75rem;
+  width: 1.75rem;
+  border-radius: 6px;
+  object-fit: contain;
+}
+
+.md-nav__title .md-nav__button.md-logo img {
+  height: 1.75rem;
+  width: 1.75rem;
+  border-radius: 6px;
+}
+
+/* MDL Hero Banner */
+.uyawa-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 2.25rem 1.5rem 2rem;
+  margin-bottom: 2rem;
+  border-radius: 14px;
+  border: 1px solid var(--md-default-fg-color--lightest);
+  background: radial-gradient(
+      circle at 50% 0%,
+      rgba(88, 166, 245, 0.16),
+      transparent 62%
+    ),
+    var(--md-code-bg-color);
+}
+
+.uyawa-hero__icon {
+  width: 96px;
+  height: 96px;
+  border-radius: 20px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35),
+    0 0 0 1px rgba(96, 176, 240, 0.28);
+  margin-bottom: 1rem;
+}
+
+.uyawa-hero__title {
+  margin: 0 !important;
+  font-size: 2.1rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.uyawa-hero__badge {
+  display: inline-block;
+  margin-top: 0.45rem;
+  padding: 0.18rem 0.65rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--uyawa-accent-strong);
+  background: var(--uyawa-accent-soft);
+  border: 1px solid rgba(96, 176, 240, 0.3);
+}
+
+.uyawa-hero__tagline {
+  max-width: 42rem;
+  margin: 0.85rem auto 1.35rem;
+  font-size: 1rem;
+  color: var(--md-default-fg-color--light);
+}
+
+.uyawa-hero__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.65rem;
+}
+
+/* MDL Feature Grid */
+.uyawa-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 0.9rem;
+  margin: 1.25rem 0 2rem;
+}
+
+.uyawa-card {
+  padding: 1.05rem 1.15rem;
+  border-radius: 12px;
+  border: 1px solid var(--md-default-fg-color--lightest);
+  background: var(--md-code-bg-color);
+  transition: border-color 0.18s ease, transform 0.18s ease;
+}
+
+.uyawa-card:hover {
+  border-color: var(--md-accent-fg-color);
+  transform: translateY(-2px);
+}
+
+.uyawa-card h3 {
+  margin: 0 0 0.4rem !important;
+  font-size: 0.96rem;
+  color: var(--md-accent-fg-color);
+}
+
+.uyawa-card p {
+  margin: 0;
+  font-size: 0.86rem;
+  line-height: 1.5;
+  color: var(--md-default-fg-color--light);
+}
+
+/* MDL Showcase Cards */
+.uyawa-showcase {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 1.35rem;
+  margin: 1.25rem 0 2rem;
+}
+
+.uyawa-shot {
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid var(--md-default-fg-color--lightest);
+  background: var(--md-code-bg-color);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
+}
+
+.uyawa-shot img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-bottom: 1px solid var(--md-default-fg-color--lightest);
+}
+
+.uyawa-shot__caption {
+  padding: 0.8rem 1.1rem;
+  font-size: 0.86rem;
+  color: var(--md-default-fg-color--light);
+}
+
+.uyawa-shot__caption strong {
+  color: var(--md-default-fg-color);
+}

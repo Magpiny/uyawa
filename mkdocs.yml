@@ -1,33 +1,41 @@
-site_name: Uyawa Documentation
-site_description: Fast, lightweight native cross-platform code editor
+site_name: Uyawa
+site_description: Fast, lightweight native cross-platform text and code editor
 docs_dir: docs
 theme:
   name: material
+  logo: assets/uyawa.png
+  favicon: assets/uyawa.png
   palette:
     - media: "(prefers-color-scheme: dark)"
       scheme: slate
-      primary: teal
-      accent: cyan
+      primary: custom
+      accent: custom
       toggle:
         icon: material/brightness-4
         name: Switch to light mode
     - media: "(prefers-color-scheme: light)"
       scheme: default
-      primary: teal
-      accent: cyan
+      primary: custom
+      accent: custom
       toggle:
         icon: material/brightness-7
         name: Switch to dark mode
   features:
     - navigation.instant
     - navigation.sections
+    - navigation.tabs
     - navigation.top
     - search.suggest
     - search.highlight
     - content.code.copy
 
+extra_css:
+  - stylesheets/mdl.css
+
 markdown_extensions:
   - admonition
+  - attr_list
+  - md_in_html
   - pymdownx.highlight:
       anchor_linenums: true
   - pymdownx.superfences
@@ -38,6 +46,6 @@ markdown_extensions:
       permalink: true
 
 nav:
-  - Home: index.md
+  - Overview: index.md
   - Plugin Development: plugin-development.md
   - WakaTime Integration: wakatime.md

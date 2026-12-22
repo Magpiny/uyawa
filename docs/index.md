@@ -1,16 +1,84 @@
-# Uyawa Documentation
+<div class="uyawa-hero" markdown>
 
-Welcome to the official documentation for **Uyawa** — a fast, lightweight, native ISO C++23 code editor designed to feel effortless on modern GPUs while remaining snappy on legacy CPU-only machines.
+<img src="assets/uyawa.png" alt="Uyawa App Icon" class="uyawa-hero__icon" />
+
+<h1 class="uyawa-hero__title">Uyawa</h1>
+<span class="uyawa-hero__badge">v1.0.0 · Magpiny Design Language (MDL v2.0)</span>
+
+<p class="uyawa-hero__tagline">
+  A fast, lightweight text and code editor that opens instantly, stays light on memory,
+  and runs smoothly on both modern GPUs and older CPU-only machines.
+</p>
+
+<div class="uyawa-hero__actions" markdown>
+[Get Started](#getting-started-beginners-experts){ .md-button .md-button--primary }
+[Showcase](#showcase){ .md-button }
+[Write a Plugin](plugin-development.md){ .md-button }
+</div>
+
+</div>
 
 ---
 
-## Table of Contents
-1. [Philosophy & Architecture](#philosophy--architecture)
-2. [Getting Started (Beginners & Experts)](#getting-started-beginners--experts)
-3. [First-Class Languages & LSP Setup](#first-class-languages--lsp-setup)
-4. [Vim Mode, Minimap, Git & Debugging](#vim-mode-minimap-git--debugging)
-5. [Writing Native Plugins](plugin-development.md)
-6. [WakaTime Time Tracking](wakatime.md)
+## About Uyawa
+
+**Uyawa** is a native, cross-platform code and text editor built for developers who want the responsiveness of a classic native editor with the modern tools of an IDE — without waiting on heavy runtimes or burning gigabytes of RAM.
+
+Whether you are opening a single config file, jumping into a multi-million-line C++ repository, or working on an older laptop without a dedicated GPU, Uyawa launches in a fraction of a second and keeps out of your way.
+
+### What Uyawa Does
+
+<div class="uyawa-grid">
+  <div class="uyawa-card">
+    <h3>Instant Editing & Huge Files</h3>
+    <p>Piece-tree rope buffer, multi-cursor editing, code folding, Vim motions, and a 1:1 synchronized minimap that stay responsive even on 1M+ line files.</p>
+  </div>
+  <div class="uyawa-card">
+    <h3>GPU + SIMD CPU Rendering</h3>
+    <p>Draws crisp HarfBuzz-shaped text and ligatures via OpenGL 3.3 / Direct3D 11, with an automatic AVX2 / SSE2 / NEON software fallback for legacy hardware.</p>
+  </div>
+  <div class="uyawa-card">
+    <h3>Live Code Intelligence</h3>
+    <p>Tree-sitter syntax highlighting and Microsoft LSP 3.17 diagnostics, hover docs, autocomplete, and F12 navigation for C/C++, Rust, Python, JS/TS, HTML/CSS3, and Qt/QML.</p>
+  </div>
+  <div class="uyawa-card">
+    <h3>Built-In Terminal & Debugger</h3>
+    <p>Near-instant PTY/ConPTY split terminal, task runner, and integrated C++/Rust debugging panel (<code>gdb</code>, <code>lldb</code>, <code>rust-gdb</code>, <code>rust-lldb</code>).</p>
+  </div>
+  <div class="uyawa-card">
+    <h3>Git & Live Markdown</h3>
+    <p>GitHub-style soft-wrapped Split Diff, <code>+</code>/<code>~</code>/<code>-</code> gutter signs, inline Git Blame, and live Markdown preview with HTML, images, links, and LaTeX math.</p>
+  </div>
+  <div class="uyawa-card">
+    <h3>Tulivu Themes, i18n & Plugins</h3>
+    <p>10 handcrafted MDL v2.0 dark & light themes, 7 UI languages, and a capability-enforced C99 native plugin ABI with 5 bundled plugins.</p>
+  </div>
+</div>
+
+---
+
+## Showcase
+
+<div class="uyawa-showcase">
+  <div class="uyawa-shot">
+    <img src="assets/uyawa_editor.png" alt="Uyawa Editor Workspace" />
+    <div class="uyawa-shot__caption">
+      <strong>Editor Workspace</strong> — Live inline LSP diagnostics, 1:1 minimap, Git gutter signs, muted <code>.gitignore</code> paths, and integrated split terminal.
+    </div>
+  </div>
+  <div class="uyawa-shot">
+    <img src="assets/uyawa_home.png" alt="Uyawa Welcome Screen" />
+    <div class="uyawa-shot__caption">
+      <strong>Clean Welcome Screen</strong> — Instant access to Open Folder, New Project, Recent Workspaces, and Command Palette without clutter.
+    </div>
+  </div>
+  <div class="uyawa-shot">
+    <img src="assets/uyawa_about.png" alt="About Uyawa & Tulivu Themes" />
+    <div class="uyawa-shot__caption">
+      <strong>MDL v2.0 & Tulivu Themes</strong> — Consistent native chrome, adaptive dark & light palettes, and HiDPI-aware typography across Linux and Windows.
+    </div>
+  </div>
+</div>
 
 ---
 
@@ -22,7 +90,7 @@ Uyawa is built around four engineering principles:
    - On systems with OpenGL 3.3 Core (Linux) or Direct3D 11 (Windows), Uyawa draws all editor chrome, syntax glyphs, squiggles, and minimap geometry in instanced GPU passes.
    - On legacy hardware, virtual machines, or when invoked with `--software`, Uyawa transparently falls back to its custom **SIMD CPU compositor** (`AVX2` / `SSE2` / `NEON`) with identical typography.
 2. **Low-Memory Piece-Tree Rope Buffer**:
-   - Files are stored in a piece-tree rope rather than a flat `std::string`, enabling instant opening and low-memory multi-cursor editing even on large files.
+   - Files are stored in a SumTree piece-tree rope rather than a flat `std::string`, enabling instant opening and low-memory multi-cursor editing even on huge files.
 3. **Magpiny Design Language (MDL v2.0) & Tulivu Themes**:
    - Ten curated palettes (*Mawe*, *Ziwa*, *Udongo*, *Msitu*, *Jioni* — Dark & Light) with zero harsh `#000000`/`#FFFFFF` extremes and HiDPI-aware scaling.
 4. **Capability-Enforced Native Extensions**:
@@ -36,7 +104,7 @@ Uyawa is built around four engineering principles:
 - **Zero-Config First Run**: Launch `uyawa` to see the Welcome Screen with one-click **Open Folder**, **New Project**, **Recent Projects**, and **Command Palette (`Ctrl+Shift+P`)**.
 - **Command Palette (`Ctrl+Shift+P`)**: Don’t memorize shortcuts — type what you want (*"theme"*, *"vim"*, *"minimap"*, *"debug"*, *"diff"*) and press Enter.
 - **Bundled Fonts & Ligatures**: JetBrains Mono and MesloLGS Nerd Font Mono ship inside `assets/fonts/`. Use **View → Select System Font…** to switch fonts or **Settings → Font → Bold / Italic** to opt into bold/italic text.
-- **Clean Explorer**: `.gitignore`-matched directories (like `build/`, `target/`, `node_modules/`) are softly muted so your source files stand out immediately.
+- **Clean Explorer**: `.gitignore`-matched directories (like `build/`, `target/`, `node_modules/`) are softly muted so your source files stand out immediately — while remaining fully inspectable and editable.
 
 ### For Power Users & Experts
 - **CLI Integration**:
@@ -45,7 +113,7 @@ Uyawa is built around four engineering principles:
   - `uyawa --diff old.cpp new.cpp` — opens a side-by-side Split Diff view.
   - `uyawa --software` — forces the SIMD CPU backend.
 - **Multi-Cursor Editing**: `Ctrl+D` selects the next occurrence; `Alt+Click` places additional cursors anywhere.
-- **Dockable `wxAUI` Workspace**: Dock, resize, or toggle the full-height Explorer (`Ctrl+B`), right-hand Tagbar Outline (`Alt+O`), Integrated Terminal (`Ctrl+\``), Workspace Search (`Ctrl+Shift+F`), and Debug Panel (`F5`).
+- **Dockable `wxAUI` Workspace**: Dock, resize, or toggle the full-height Explorer (`Ctrl+B`), right-hand Tagbar Outline (`Alt+O`), Integrated Terminal (`Ctrl+\`` / `Ctrl+Shift+5` split), Workspace Search (`Ctrl+Shift+F`), Live Markdown Preview (`Ctrl+Shift+M`), and Debug Panel (`F5`).
 
 ---
 
@@ -62,7 +130,8 @@ Uyawa includes built-in highlighting, Tree-sitter queries (`assets/queries/`), b
 | **HTML & CSS3** | `vscode-html/css-language-server` | `npm i -g vscode-langservers-extracted` |
 | **Qt / QML** | Built-in QML highlighter + `qmlls` | Shipped with Qt 6 (`qt6-declarative`) |
 
-> **Tip for C/C++ projects:** Generate a `compile_commands.json` (`cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON ...` or `cmake --preset ...`) so `clangd` resolves all project headers with zero false diagnostics.
+!!! tip "C/C++ Projects"
+    Generate a `compile_commands.json` (`cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON ...` or `cmake --preset ...`) so `clangd` resolves all project headers with zero false diagnostics.
 
 ---
 
