@@ -47,7 +47,7 @@ jobs:
       - name: Install Clang & Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build clang libstdc++-14-dev pkg-config python3-pip \
+          sudo apt-get install -y ninja-build clang g++-14 pkg-config python3-pip \
             libfreetype-dev libharfbuzz-dev libgl-dev libegl-dev fonts-dejavu-core
           python3 -m pip install --break-system-packages "cmake>=4.2"
       - name: Build & Test (Clang Hardened Release)
