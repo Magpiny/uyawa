@@ -15,6 +15,7 @@
 #include <fstream>
 #include <optional>
 #include <random>
+#include <sstream>
 #include <string>
 
 #include "uyawa/core/autosave.hpp"
@@ -189,9 +190,14 @@ TEST_CASE("AutosaveController debounces edits, saves atomically, and backs off o
     CHECK_FALSE(bus.IsDirty());
 
     // Verify CRLF serialization persisted cleanly to disk.
-    std::ifstream in(target, std::ios::binary);
-    const std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    CHECK(raw == "hello\r\ninitial");
+    // Close the ifstream before triggering the next atomic save so Windows
+    // MoveFileExW does not hit ERROR_SHARING_VIOLATION on the open handle.
+    {
+        std::ifstream in(target, std::ios::binary);
+        std::ostringstream oss;
+        oss << in.rdbuf();
+        CHECK(oss.str() == "hello\r\ninitial");
+    }
 
     // Focus-loss mode flushes immediately on FOCUS_LOST without waiting for delay.
     cfg.m_mode = AutosaveMode::ON_FOCUS_LOSS;

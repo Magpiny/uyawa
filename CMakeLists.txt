@@ -411,6 +411,10 @@ if(UYAWA_BUILD_TESTS)
         Catch2::Catch2WithMain
     )
     uyawa_set_strict_warnings(uyawa_unit_tests)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        # Catch2 TEST_CASE macros expand __COUNTER__, flagged under -Wpedantic on Clang 22+.
+        target_compile_options(uyawa_unit_tests PRIVATE -Wno-unknown-warning-option -Wno-c2y-extensions)
+    endif()
     uyawa_apply_sanitizers(uyawa_unit_tests)
 
     include(CTest)

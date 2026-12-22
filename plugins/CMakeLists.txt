@@ -17,6 +17,12 @@ function(uyawa_add_native_plugin name source_file)
         LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugins/${name}"
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugins/${name}"
     )
+    foreach(cfg DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+        set_target_properties(uyawa_plugin_${name} PROPERTIES
+            LIBRARY_OUTPUT_DIRECTORY_${cfg} "${CMAKE_BINARY_DIR}/plugins/${name}"
+            RUNTIME_OUTPUT_DIRECTORY_${cfg} "${CMAKE_BINARY_DIR}/plugins/${name}"
+        )
+    endforeach()
     if(MSVC)
         target_compile_definitions(uyawa_plugin_${name} PRIVATE _CRT_SECURE_NO_WARNINGS)
         target_compile_options(uyawa_plugin_${name} PRIVATE /W4 /WX)

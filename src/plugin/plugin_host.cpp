@@ -54,6 +54,45 @@ void close_plugin_lib(void *handle) noexcept {
     return oss.str();
 }
 
+[[nodiscard]] fs::path resolve_native_entry_path(const fs::path &plugin_dir,
+                                                 std::string_view entry_rel) {
+    const fs::path direct = plugin_dir / fs::path(entry_rel);
+    std::error_code ec;
+    if (fs::is_regular_file(direct, ec) && !ec) {
+        return direct;
+    }
+
+    // Cross-platform shared library name fallback so a single plugin.json works
+    // on Linux (.so), Windows (.dll without lib prefix), and macOS (.dylib).
+    std::string fname = direct.filename().string();
+    for (const std::string_view ext : {".so", ".dll", ".dylib"}) {
+        if (fname.size() > ext.size() && fname.ends_with(ext)) {
+            fname.erase(fname.size() - ext.size());
+            break;
+        }
+    }
+    if (fname.size() > 3U && fname.starts_with("lib")) {
+        fname.erase(0, 3U);
+    }
+
+    const fs::path base_dir = direct.parent_path();
+#ifdef _WIN32
+    const std::string candidates[] = {fname + ".dll", "lib" + fname + ".dll"};
+#elif defined(__APPLE__)
+    const std::string candidates[] = {"lib" + fname + ".dylib", fname + ".dylib"};
+#else
+    const std::string candidates[] = {"lib" + fname + ".so", fname + ".so"};
+#endif
+    for (const auto &cand : candidates) {
+        const fs::path p = base_dir / cand;
+        ec.clear();
+        if (fs::is_regular_file(p, ec) && !ec) {
+            return p;
+        }
+    }
+    return direct;
+}
+
 }  // namespace
 
 thread_local PluginHost *PluginHost::s_active_host = nullptr;
@@ -142,7 +181,7 @@ std::vector<PluginManifest> PluginHost::DiscoverManifests(const fs::path &plugin
         }
 
         if (const auto entry_rel = parsed->GetString("entry"); !entry_rel.empty()) {
-            m.m_entry_path = entry.path() / std::filesystem::path(entry_rel);
+            m.m_entry_path = resolve_native_entry_path(entry.path(), entry_rel);
         }
         if (const auto mem = parsed->GetInt("memory_limit_mb"); mem > 0 && mem <= 256) {
             m.m_memory_limit_mb = static_cast<std::uint32_t>(mem);

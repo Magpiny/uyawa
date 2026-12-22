@@ -13,6 +13,7 @@
 
 #include <cstring>
 #include <fstream>
+#include <sstream>
 #include <system_error>
 
 #include "uyawa/platform/fs_atomic.hpp"
@@ -94,7 +95,9 @@ auto read_wal_snapshot(const std::filesystem::path &wal_file)
     if (!in.is_open()) {
         return std::unexpected(WalError::IO_FAILED);
     }
-    const std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::ostringstream oss;
+    oss << in.rdbuf();
+    const std::string raw = oss.str();
     constexpr std::size_t HEADER_LEN = WAL_MAGIC.size() + 4U + 16U;
     if (raw.size() < HEADER_LEN) {
         return std::unexpected(WalError::TRUNCATED_RECORD);
