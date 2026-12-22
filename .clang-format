@@ -3,7 +3,7 @@ BasedOnStyle:                        Google
 IndentWidth:                         4
 UseTab:                              Never
 ColumnLimit:                         100
-Standard:                            c++23
+Standard:                            Latest
 BreakBeforeBraces:                   Attach
 PointerAlignment:                    Right
 SortIncludes:                        CaseInsensitive

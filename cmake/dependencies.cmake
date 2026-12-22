@@ -132,14 +132,14 @@ function(uyawa_setup_tree_sitter)
     endif()
 
     message(STATUS "tree-sitter not found locally; fetching pinned tag v0.25.3")
-    FetchContent_Declare(
+    FetchContent_Populate(
         tree_sitter
+        QUIET
         GIT_REPOSITORY https://github.com/tree-sitter/tree-sitter.git
         GIT_TAG        v0.25.3
         GIT_SHALLOW    TRUE
         SOURCE_DIR     ${CMAKE_SOURCE_DIR}/libs/tree-sitter
     )
-    FetchContent_Populate(tree_sitter)
 
     add_library(uyawa_tree_sitter_c STATIC
         ${tree_sitter_SOURCE_DIR}/lib/src/lib.c
