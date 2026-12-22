@@ -293,6 +293,7 @@ if(UYAWA_BUILD_GUI)
     add_executable(uyawa WIN32
         src/main.cpp
         $<$<BOOL:${WIN32}>:packaging/windows/uyawa.rc>
+        $<$<BOOL:${MSVC}>:packaging/windows/uyawa.manifest>
     )
     target_compile_features(uyawa PRIVATE cxx_std_23)
     target_link_libraries(uyawa PRIVATE uyawa_ui)

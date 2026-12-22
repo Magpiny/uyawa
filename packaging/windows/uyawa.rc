@@ -1,7 +1,7 @@
-// Uyawa Win32 Version & Manifest Resource (x64 & ARM64)
+// Uyawa Win32 Version & Icon Resource (x64 & ARM64)
+// Note: uyawa.manifest is merged directly by CMake/MSVC mt.exe to avoid CVT1100 duplicate RT_MANIFEST.
 #include <winver.h>
 
-1 24 "uyawa.manifest"
 IDI_ICON1 ICON "uyawa.ico"
 
 VS_VERSION_INFO VERSIONINFO

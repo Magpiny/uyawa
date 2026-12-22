@@ -13,7 +13,10 @@
     <Property Id="ARPPRODUCTICON" Value="UyawaIcon.ico" />
 
     <StandardDirectory Id="ProgramFiles6432Folder">
-      <Directory Id="INSTALLFOLDER" Name="Uyawa" />
+      <Directory Id="INSTALLFOLDER" Name="Uyawa">
+        <Directory Id="ASSETSFOLDER" Name="assets" />
+        <Directory Id="POFOLDER" Name="po" />
+      </Directory>
     </StandardDirectory>
 
     <StandardDirectory Id="ProgramMenuFolder">
@@ -37,10 +40,18 @@
       </Component>
     </ComponentGroup>
 
+    <ComponentGroup Id="UyawaAssets" Directory="ASSETSFOLDER">
+      <Files Include="assets\**" />
+    </ComponentGroup>
+
+    <ComponentGroup Id="UyawaLocales" Directory="POFOLDER">
+      <Files Include="po\**" />
+    </ComponentGroup>
+
     <Feature Id="MainFeature" Title="Uyawa Code Editor" Level="1">
       <ComponentGroupRef Id="UyawaComponents" />
-      <Files Directory="INSTALLFOLDER" Include="assets\**" />
-      <Files Directory="INSTALLFOLDER" Include="po\**" />
+      <ComponentGroupRef Id="UyawaAssets" />
+      <ComponentGroupRef Id="UyawaLocales" />
     </Feature>
   </Package>
 </Wix>
