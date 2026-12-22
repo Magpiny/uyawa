@@ -58,11 +58,13 @@ TEST_CASE("LspSessionManager drives live clangd diagnostics when clangd is insta
     }
 
     std::atomic<bool> got_non_empty_diag{false};
+    uyawa::lsp::LspSessionManager *mgr_ptr = nullptr;
     uyawa::lsp::LspSessionManager mgr([&](const std::string &) {
-        if (!mgr.DiagnosticsForFile(cpp_file).empty()) {
+        if (mgr_ptr != nullptr && !mgr_ptr->DiagnosticsForFile(cpp_file).empty()) {
             got_non_empty_diag.store(true);
         }
     });
+    mgr_ptr = &mgr;
     mgr.SetWorkspaceRoot(root);
     mgr.NotifyOpen(cpp_file, 1, broken_src);
 
