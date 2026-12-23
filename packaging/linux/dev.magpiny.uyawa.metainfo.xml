@@ -41,6 +41,6 @@
   <content_rating type="oars-1.1" />
   <launchable type="desktop-id">dev.magpiny.uyawa.desktop</launchable>
   <releases>
-    <release version="1.0.2" date="2026-12-23"/>
+    <release version="1.0.3" date="2026-12-23"/>
   </releases>
 </component>

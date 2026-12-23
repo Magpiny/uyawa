@@ -47,6 +47,7 @@ class TerminalCanvas final : public wxWindow {
     void ClearScreen();
     void ApplyTheme();
     void ApplyFontConfig(const std::filesystem::path &font_path, std::uint16_t font_px);
+    void SetShellExitCallback(TerminalCloseCallback cb) { m_on_shell_exit = std::move(cb); }
 
     [[nodiscard]] bool IsRunning() const noexcept { return m_pty.IsAlive(); }
     [[nodiscard]] std::string ShellName() const { return m_pty.ShellDisplayName(); }
@@ -108,6 +109,8 @@ class TerminalPanel final : public wxPanel {
     void RunCommand(std::string_view command, const std::filesystem::path &working_dir);
     void ClearTerminal();
     void ToggleSplit();
+    void CloseActivePane();
+    void ClosePane(TerminalCanvas *pane);
     [[nodiscard]] bool IsSplit() const noexcept { return m_split_canvas != nullptr; }
     void FocusTerminal();
     void ApplyTheme();

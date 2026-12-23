@@ -1,7 +1,7 @@
 {
   "id": "dev.magpiny.uyawa.wakatime",
   "name": "WakaTime Time Tracker",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Sends automatic coding-activity heartbeats to WakaTime via wakatime-cli.",
   "kind": "native",
   "entry": "libuyawa_plugin_wakatime.so",

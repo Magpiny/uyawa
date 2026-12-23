@@ -135,7 +135,7 @@ std::optional<LanguageServerSpec> resolve_server_spec_for_language(
             std::vector<std::string> args{
                 "--background-index",
                 "--background-index-priority=low",
-                "--pch-storage=memory",
+                "--pch-storage=disk",
                 "--clang-tidy=false",
                 "--header-insertion=never",
                 "--completion-style=bundled",

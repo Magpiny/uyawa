@@ -1,7 +1,7 @@
 <div class="uyawa-hero">
   <img src="assets/uyawa.png" alt="Uyawa App Icon" class="uyawa-hero__icon" />
   <h1 class="uyawa-hero__title">Uyawa</h1>
-  <p class="uyawa-hero__version">Version 1.0.2 · Linux &amp; Windows</p>
+  <p class="uyawa-hero__version">Version 1.0.3 · Linux &amp; Windows</p>
   <p class="uyawa-hero__tagline">
     A fast, lightweight text and code editor that opens instantly, stays light on memory,
     and runs smoothly on both modern GPUs and older CPU-only machines.

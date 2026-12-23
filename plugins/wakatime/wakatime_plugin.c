@@ -51,9 +51,9 @@ static void on_send_heartbeat(void *user_data) {
 
     /* Invoke wakatime-cli in the background when installed on PATH. */
 #ifdef _WIN32
-    const int rc = system("start /B wakatime-cli --plugin \"uyawa/1.0.2 uyawa-wakatime/1.0.2\" --entity-type app --entity uyawa >NUL 2>&1");
+    const int rc = system("start /B wakatime-cli --plugin \"uyawa/1.0.3 uyawa-wakatime/1.0.3\" --entity-type app --entity uyawa >NUL 2>&1");
 #else
-    const int rc = system("command -v wakatime-cli >/dev/null 2>&1 && (wakatime-cli --plugin \"uyawa/1.0.2 uyawa-wakatime/1.0.2\" --entity-type app --entity uyawa >/dev/null 2>&1 &)");
+    const int rc = system("command -v wakatime-cli >/dev/null 2>&1 && (wakatime-cli --plugin \"uyawa/1.0.3 uyawa-wakatime/1.0.3\" --entity-type app --entity uyawa >/dev/null 2>&1 &)");
 #endif
     if (rc == 0) {
         st->last_heartbeat_epoch = now;
@@ -87,13 +87,13 @@ UYAWA_PLUGIN_EXPORT int uyawa_plugin_init(const UyawaHostApi *host,
         UYAWA_CAP_READ_BUFFER | UYAWA_CAP_REGISTER_COMMAND | UYAWA_CAP_STATUS_WIDGET;
     out_desc->plugin_id = "dev.magpiny.uyawa.wakatime";
     out_desc->display_name = "WakaTime Time Tracker";
-    out_desc->semver = "1.0.2";
+    out_desc->semver = "1.0.3";
 
     if (host->register_command != NULL) {
         (void)host->register_command("wakatime.heartbeat", &g_state, on_send_heartbeat);
         (void)host->register_command("wakatime.status", &g_state, on_show_status);
     }
-    log_info("[wakatime] Plugin initialized (v1.0.2).");
+    log_info("[wakatime] Plugin initialized (v1.0.3).");
     return 0;
 }
 

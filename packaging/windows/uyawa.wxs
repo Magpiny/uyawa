@@ -3,7 +3,7 @@
   <Package
       Name="Uyawa Code Editor"
       Manufacturer="Magpiny"
-      Version="1.0.2.0"
+      Version="1.0.3.0"
       UpgradeCode="8A7F42D1-6E3B-4C91-9B12-55C3E8D14A90"
       Scope="perMachine">
 

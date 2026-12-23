@@ -1,6 +1,6 @@
 <div align="center">
   <img src="assets/icons/uyawa.png" alt="Uyawa Icon" width="104" height="104" />
-  <h1>Uyawa <code>v1.0.2</code></h1>
+  <h1>Uyawa <code>v1.0.3</code></h1>
   <p><strong>A fast, lightweight text and code editor that stays out of your way.</strong></p>
   <p>Built to open instantly, use minimal memory, and feel smooth on both modern desktops and older laptops — on Linux and Windows.</p>
   <p>

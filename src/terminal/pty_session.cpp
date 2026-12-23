@@ -334,14 +334,46 @@ void PtySession::ReaderLoop(std::stop_token stop) {
 
 #ifdef _WIN32
     while (!stop.stop_requested() && m_pipe_out_r != nullptr) {
-        DWORD bytes_read = 0;
-        const BOOL ok = ReadFile(static_cast<HANDLE>(m_pipe_out_r), buf.data(),
-                                 static_cast<DWORD>(buf.size()), &bytes_read, nullptr);
-        if (!ok || bytes_read == 0) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(static_cast<HANDLE>(m_pipe_out_r), nullptr, 0, nullptr, &avail,
+                           nullptr)) {
             break;
         }
-        if (m_on_output) {
-            m_on_output(std::string_view(buf.data(), bytes_read));
+        if (avail > 0) {
+            DWORD bytes_read = 0;
+            const DWORD to_read = std::min<DWORD>(avail, static_cast<DWORD>(buf.size()));
+            const BOOL ok = ReadFile(static_cast<HANDLE>(m_pipe_out_r), buf.data(), to_read,
+                                     &bytes_read, nullptr);
+            if (!ok || bytes_read == 0) {
+                break;
+            }
+            if (m_on_output) {
+                m_on_output(std::string_view(buf.data(), bytes_read));
+            }
+            continue;
+        }
+
+        // No bytes ready: check whether the child shell (e.g. PowerShell after `exit`)
+        // has terminated. ConPTY keeps the output pipe open until ClosePseudoConsole(),
+        // so polling the process handle prevents ReadFile from hanging forever on exit.
+        if (m_process != nullptr &&
+            WaitForSingleObject(static_cast<HANDLE>(m_process), 15) == WAIT_OBJECT_0) {
+            // Drain any final bytes emitted right before process exit.
+            while (PeekNamedPipe(static_cast<HANDLE>(m_pipe_out_r), nullptr, 0, nullptr, &avail,
+                                 nullptr) &&
+                   avail > 0) {
+                DWORD bytes_read = 0;
+                const DWORD to_read = std::min<DWORD>(avail, static_cast<DWORD>(buf.size()));
+                if (!ReadFile(static_cast<HANDLE>(m_pipe_out_r), buf.data(), to_read, &bytes_read,
+                              nullptr) ||
+                    bytes_read == 0) {
+                    break;
+                }
+                if (m_on_output) {
+                    m_on_output(std::string_view(buf.data(), bytes_read));
+                }
+            }
+            break;
         }
     }
     if (m_process != nullptr) {

@@ -10,7 +10,7 @@
 cmake_minimum_required(VERSION 4.2)
 
 project(uyawa
-    VERSION     1.0.2
+    VERSION     1.0.3
     DESCRIPTION "Uyawa — High-speed, low-memory C++23 GPU/CPU code editor"
     LANGUAGES   C CXX
 )

@@ -9,12 +9,23 @@
 # /////////////////////////////////////////////////////////////////////////////
 
 include_guard(GLOBAL)
+include(CheckIPOSupported)
 
 option(UYAWA_ENABLE_HARDENING "Enable production security & size hardening in Release builds" ON)
+option(UYAWA_ENABLE_LTO "Enable Link-Time Optimization (IPO/LTO) in Release builds" ON)
+
+set(_UYAWA_IPO_AVAILABLE FALSE)
+if(UYAWA_ENABLE_LTO)
+    check_ipo_supported(RESULT _UYAWA_IPO_AVAILABLE OUTPUT _UYAWA_IPO_ERR LANGUAGES C CXX)
+endif()
 
 function(uyawa_apply_release_hardening target_name)
     if(NOT UYAWA_ENABLE_HARDENING)
         return()
+    endif()
+
+    if(_UYAWA_IPO_AVAILABLE)
+        set_property(TARGET ${target_name} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
     endif()
 
     if(MSVC)

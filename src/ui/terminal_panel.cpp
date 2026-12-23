@@ -523,6 +523,13 @@ void TerminalCanvas::OnKeyDown(wxKeyEvent &evt) {
         return;
     }
 
+    if (evt.ControlDown() && evt.ShiftDown() && key == 'W') {
+        if (m_on_shell_exit) {
+            m_on_shell_exit();
+        }
+        return;
+    }
+
     if (evt.ControlDown() && !evt.AltDown()) {
         if (key >= 'A' && key <= 'Z') {
             const char ctrl = static_cast<char>(key - 'A' + 1);
@@ -640,11 +647,7 @@ TerminalPanel::TerminalPanel(wxWindow *parent, const uyawa::theme::ThemeRegistry
     m_split_link = make_action_link("Split", [this]() { ToggleSplit(); });
     m_restart_link = make_action_link("Restart", [this]() { RestartShell(m_last_cwd); });
     m_clear_link = make_action_link("Clear", [this]() { ClearTerminal(); });
-    m_close_link = make_action_link("Close", [this]() {
-        if (m_on_close) {
-            m_on_close();
-        }
-    });
+    m_close_link = make_action_link("Close", [this]() { CloseActivePane(); });
 
     hdr_sizer->Add(m_split_link, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(14));
     hdr_sizer->Add(m_restart_link, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(14));
@@ -657,11 +660,7 @@ TerminalPanel::TerminalPanel(wxWindow *parent, const uyawa::theme::ThemeRegistry
 
     m_body = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE);
     auto *body_sizer = new wxBoxSizer(wxHORIZONTAL);
-    m_canvas = new TerminalCanvas(m_body, registry, [this]() {
-        if (m_on_close) {
-            m_on_close();
-        }
-    });
+    m_canvas = new TerminalCanvas(m_body, registry, [this]() { ClosePane(m_canvas); });
     body_sizer->Add(m_canvas, 1, wxEXPAND);
     m_body->SetSizer(body_sizer);
     root->Add(m_body, 1, wxEXPAND);
@@ -694,11 +693,8 @@ void TerminalPanel::ToggleSplit() {
 
     m_split_divider = new wxPanel(m_body, wxID_ANY, wxDefaultPosition, wxSize(1, -1));
     m_split_divider->SetBackgroundColour(to_wx_colour(m_registry->Active().m_ui.m_border));
-    m_split_canvas = new TerminalCanvas(m_body, *m_registry, [this]() {
-        if (m_split_canvas != nullptr) {
-            ToggleSplit();
-        }
-    });
+    m_split_canvas =
+        new TerminalCanvas(m_body, *m_registry, [this]() { ClosePane(m_split_canvas); });
     if (!m_font_path.empty()) {
         m_split_canvas->ApplyFontConfig(m_font_path, m_font_px);
     }
@@ -709,6 +705,55 @@ void TerminalPanel::ToggleSplit() {
     m_body->Layout();
     m_split_canvas->StartShell(m_last_cwd);
     m_split_canvas->SetFocus();
+}
+
+void TerminalPanel::CloseActivePane() {
+    if (m_split_canvas != nullptr) {
+        TerminalCanvas *target = (m_split_canvas->HasFocus()) ? m_split_canvas : m_canvas;
+        ClosePane(target);
+        return;
+    }
+    if (m_on_close) {
+        m_on_close();
+    }
+}
+
+void TerminalPanel::ClosePane(TerminalCanvas *pane) {
+    if (pane == nullptr) {
+        return;
+    }
+    if (m_split_canvas == nullptr) {
+        if (m_on_close) {
+            m_on_close();
+        }
+        return;
+    }
+    auto *body_sizer = m_body->GetSizer();
+    if (body_sizer == nullptr) {
+        return;
+    }
+    if (pane == m_split_canvas) {
+        ToggleSplit();
+        return;
+    }
+    if (pane == m_canvas) {
+        // Promote the surviving right split pane to primary so the user's session stays alive.
+        m_canvas->StopShell();
+        body_sizer->Detach(m_canvas);
+        m_canvas->Destroy();
+        if (m_split_divider != nullptr) {
+            body_sizer->Detach(m_split_divider);
+            m_split_divider->Destroy();
+            m_split_divider = nullptr;
+        }
+        m_canvas = m_split_canvas;
+        m_split_canvas = nullptr;
+        m_canvas->SetShellExitCallback([this]() { ClosePane(m_canvas); });
+        m_split_link->SetLabel("Split");
+        m_header->Layout();
+        m_body->Layout();
+        m_canvas->SetFocus();
+    }
 }
 
 void TerminalPanel::EnsureStarted(const std::filesystem::path &working_dir) {

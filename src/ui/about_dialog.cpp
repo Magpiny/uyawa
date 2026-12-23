@@ -449,7 +449,7 @@ void show_about_dialog(wxWindow *parent, const uyawa::theme::ThemeRegistry &regi
     auto *root = new wxBoxSizer(wxVERTICAL);
 
     auto *hero =
-        new MdlHeroBanner(&dlg, registry, "Uyawa", "v1.0.2",
+        new MdlHeroBanner(&dlg, registry, "Uyawa", "v1.0.3",
                           "Feather weight, and blazing fast on both legacy and shiny hardware");
     root->Add(hero, 0, wxEXPAND);
 

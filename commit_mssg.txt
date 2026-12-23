@@ -1,21 +1,6 @@
-# Uyawa v1.0.2
+release: Uyawa v1.0.3 — LTO, Windows terminal exit & per-pane split close
 
-A fast, lightweight native text and code editor for Linux and Windows — now with full Windows installers, native Windows font discovery, scrollable terminals, and Software Center integration.
-
-## What's New in v1.0.2
-
-### Windows Installers & Experience
-- **Interactive NSIS Setup (`.exe`) & WiX MSI (`.msi`) Installers:** Both x64 and ARM64 now ship with full graphical Setup Wizards (license, install directory, Start Menu & Desktop shortcuts, `PATH` integration, and clean uninstall), plus a complete portable `.zip`.
-- **Bundled Icons, Translations & Plugins:** All programming language SVG icons, bundled Nerd/coding fonts, 7 UI translations (`po/`), Tree-sitter queries, and 5 native C99 plugins are installed directly alongside `uyawa.exe` and auto-discovered from the executable directory.
-- **Native Windows Font Discovery:** The System Font Picker now enumerates installed system and user fonts from the Windows Registry (`HKLM` / `HKCU`), `C:\Windows\Fonts`, `%LOCALAPPDATA%\Microsoft\Windows\Fonts`, and bundled fonts with clean display names.
-
-### Terminal & Cross-Platform Polish
-- **Scrollable Integrated Terminal (Linux & Windows):** Added an interactive draggable scrollbar, smooth Windows Precision Touchpad / Wayland trackpad wheel accumulation, and keyboard scrollback (`Shift+PageUp`, `Shift+PageDown`, `Shift+Home`, `Shift+End`).
-- **Linux Desktop & Software Center Integration:** Fixed legacy user `.desktop` shadowing so `pacman -U` installs appear immediately in Application Launchers and Software Centers, updated AppImage `.DirIcon` and bundled plugins, and added full AppStream metadata.
-- **High-Contrast Minimalist Documentation:** Redesigned the GitHub Pages documentation site with crisp dark & light contrast and zero visual clutter.
-
-## Downloads
-- **Windows x64:** `uyawa-1.0.2-windows-x64-setup.exe` · `uyawa-1.0.2-windows-x64.msi` · `uyawa-1.0.2-windows-x64-portable.zip`
-- **Windows ARM64:** `uyawa-1.0.2-windows-arm64-setup.exe` · `uyawa-1.0.2-windows-arm64.msi` · `uyawa-1.0.2-windows-arm64-portable.zip`
-- **Linux x86_64:** `uyawa-1.0.2-linux-x86_64.AppImage` · `uyawa-1.0.2-linux-x86_64.tar.gz`
-- **Arch Linux:** `uyawa-1.0.2-linux-x86_64.pkg.tar.zst` · `PKGBUILD`
+- Fix Windows ConPTY hanging on shell exit using non-blocking pipe/process polling
+- Close split terminal panes one by one via exit, Ctrl+Shift+W, or Close
+- Enable Release Link-Time Optimization (LTO) across GCC, Clang, and MSVC
+- Switch clangd to disk PCH storage to slash background LSP memory usage

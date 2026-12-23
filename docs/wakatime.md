@@ -39,5 +39,5 @@ Open **Settings → Extensions & Plugins… (`Ctrl+Shift+X`)** in Uyawa to confi
 ---
 
 ## Commands Provided
-- `wakatime.heartbeat` — Dispatches a rate-limited heartbeat (at most once every 120 seconds) tagged with `--plugin "uyawa/1.0.2 uyawa-wakatime/1.0.2"`.
+- `wakatime.heartbeat` — Dispatches a rate-limited heartbeat (at most once every 120 seconds) tagged with `--plugin "uyawa/1.0.3 uyawa-wakatime/1.0.3"`.
 - `wakatime.status` — Logs the active session status and total heartbeats dispatched.
