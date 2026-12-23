@@ -10,7 +10,7 @@
 cmake_minimum_required(VERSION 4.2)
 
 project(uyawa
-    VERSION     1.0.0
+    VERSION     1.0.2
     DESCRIPTION "Uyawa — High-speed, low-memory C++23 GPU/CPU code editor"
     LANGUAGES   C CXX
 )
@@ -274,7 +274,7 @@ if(UYAWA_BUILD_GUI)
         PUBLIC  uyawa_render uyawa_syntax uyawa_lsp uyawa_services uyawa_terminal uyawa_plugin uyawa_core uyawa_theme ${UYAWA_WX_LIBS}
     )
     if(WIN32)
-        target_link_libraries(uyawa_ui PRIVATE imm32 dwmapi)
+        target_link_libraries(uyawa_ui PRIVATE imm32 dwmapi advapi32)
     else()
         target_link_libraries(uyawa_ui PRIVATE OpenGL::OpenGL dl)
         find_package(PkgConfig QUIET)
@@ -313,7 +313,13 @@ if(UYAWA_BUILD_GUI)
 
     include(GNUInstallDirs)
     install(TARGETS uyawa RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-    if(UNIX AND NOT APPLE)
+    if(WIN32)
+        install(DIRECTORY assets/icons DESTINATION ${CMAKE_INSTALL_BINDIR}/assets)
+        install(DIRECTORY assets/fonts DESTINATION ${CMAKE_INSTALL_BINDIR}/assets)
+        install(DIRECTORY assets/queries DESTINATION ${CMAKE_INSTALL_BINDIR}/assets)
+        install(DIRECTORY po DESTINATION ${CMAKE_INSTALL_BINDIR})
+        install(FILES LICENSE DESTINATION .)
+    elseif(UNIX AND NOT APPLE)
         install(FILES packaging/linux/dev.magpiny.uyawa.desktop
                 DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/applications)
         install(FILES packaging/linux/dev.magpiny.uyawa.metainfo.xml
@@ -334,15 +340,48 @@ endif()
 add_subdirectory(plugins)
 
 # -----------------------------------------------------------------------------
-# CPack Cross-Platform Packaging (Linux .deb / .tar.gz, Windows .zip)
+# CPack Cross-Platform Packaging (Windows NSIS .exe + WiX .msi + ZIP, Linux .deb)
 # -----------------------------------------------------------------------------
-set(CPACK_PACKAGE_NAME "uyawa")
+set(CPACK_PACKAGE_NAME "Uyawa")
 set(CPACK_PACKAGE_VENDOR "Magpiny")
 set(CPACK_PACKAGE_VERSION ${PROJECT_VERSION})
 set(CPACK_PACKAGE_DESCRIPTION_SUMMARY ${PROJECT_DESCRIPTION})
-set(CPACK_DEBIAN_PACKAGE_MAINTAINER "Wanjare <wanjare@magpiny.dev>")
-set(CPACK_DEBIAN_PACKAGE_SECTION "editors")
-set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+set(CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/Magpiny/uyawa")
+set(CPACK_PACKAGE_CONTACT "Wanjare <wanjare@magpiny.dev>")
+set(CPACK_PACKAGE_INSTALL_DIRECTORY "Uyawa")
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/LICENSE" "${CMAKE_CURRENT_BINARY_DIR}/LICENSE.txt" COPYONLY)
+set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_BINARY_DIR}/LICENSE.txt")
+
+if(WIN32)
+    set(CPACK_GENERATOR "ZIP;NSIS;WIX")
+    set(CPACK_PACKAGE_EXECUTABLES "uyawa" "Uyawa")
+
+    set(CPACK_NSIS_DISPLAY_NAME "Uyawa Code Editor")
+    set(CPACK_NSIS_COMPRESSOR "/SOLID lzma")
+    set(CPACK_NSIS_ENABLE_UNINSTALL_BEFORE_INSTALL ON)
+    set(CPACK_NSIS_MODIFY_PATH ON)
+    set(CPACK_NSIS_INSTALLED_ICON_NAME "bin\\\\uyawa.exe")
+    set(CPACK_NSIS_CREATE_ICONS_EXTRA
+        "CreateShortCut '$DESKTOP\\\\Uyawa.lnk' '$INSTDIR\\\\bin\\\\uyawa.exe'"
+    )
+    set(CPACK_NSIS_DELETE_ICONS_EXTRA
+        "Delete '$DESKTOP\\\\Uyawa.lnk'"
+    )
+
+    set(CPACK_WIX_VERSION 4)
+    set(CPACK_WIX_UPGRADE_GUID "8A7F42D1-6E3B-4C91-9B12-55C3E8D14A90")
+    set(CPACK_WIX_PRODUCT_GUID "D1B2C3E4-19A0-4821-B7D1-901F2E3D4C5A")
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/uyawa.ico")
+        set(CPACK_NSIS_MUI_ICON "${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/uyawa.ico")
+        set(CPACK_NSIS_MUI_UNIICON "${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/uyawa.ico")
+        set(CPACK_WIX_PRODUCT_ICON "${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/uyawa.ico")
+    endif()
+else()
+    set(CPACK_DEBIAN_PACKAGE_MAINTAINER "Wanjare <wanjare@magpiny.dev>")
+    set(CPACK_DEBIAN_PACKAGE_SECTION "editors")
+    set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+endif()
 include(CPack)
 
 # -----------------------------------------------------------------------------

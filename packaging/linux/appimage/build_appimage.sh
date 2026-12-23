@@ -13,6 +13,10 @@ mkdir -p "${APPDIR}/usr/bin" \
          "${APPDIR}/usr/share/uyawa"
 
 DESTDIR="${APPDIR}" cmake --install "${BUILD_DIR}" --prefix /usr
+if [[ -d "${BUILD_DIR}/plugins" ]]; then
+    mkdir -p "${APPDIR}/usr/bin/plugins"
+    cp -r "${BUILD_DIR}/plugins/." "${APPDIR}/usr/bin/plugins/"
+fi
 cp packaging/linux/appimage/AppRun.sh "${APPDIR}/AppRun"
 chmod +x "${APPDIR}/AppRun"
 cp packaging/linux/dev.magpiny.uyawa.desktop "${APPDIR}/dev.magpiny.uyawa.desktop"

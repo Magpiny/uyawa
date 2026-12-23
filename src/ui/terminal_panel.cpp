@@ -44,6 +44,9 @@ TerminalCanvas::TerminalCanvas(wxWindow *parent, const uyawa::theme::ThemeRegist
     Bind(wxEVT_SIZE, &TerminalCanvas::OnSize, this);
     Bind(wxEVT_MOUSEWHEEL, &TerminalCanvas::OnMouseWheel, this);
     Bind(wxEVT_LEFT_DOWN, &TerminalCanvas::OnLeftDown, this);
+    Bind(wxEVT_LEFT_UP, &TerminalCanvas::OnLeftUp, this);
+    Bind(wxEVT_MOTION, &TerminalCanvas::OnMotion, this);
+    Bind(wxEVT_MOUSE_CAPTURE_LOST, &TerminalCanvas::OnMouseCaptureLost, this);
     Bind(wxEVT_KEY_DOWN, &TerminalCanvas::OnKeyDown, this);
     Bind(wxEVT_CHAR, &TerminalCanvas::OnChar, this);
 }
@@ -177,10 +180,12 @@ void TerminalCanvas::RecalculateGridSize() {
     const float cell_w = std::max(6.0F, metrics.m_cell_width);
     const float line_h = std::max(14.0F, metrics.m_line_height + 2.0F);
     const float pad = static_cast<float>(FromDIP(uyawa::theme::space::SM));
+    const float sb_reserve = static_cast<float>(FromDIP(12));
 
     const auto cols = static_cast<std::uint16_t>(std::clamp(
-        static_cast<int>((static_cast<float>(client.GetWidth()) - (pad * 2.0F)) / cell_w), 20,
-        400));
+        static_cast<int>((static_cast<float>(client.GetWidth()) - (pad * 2.0F) - sb_reserve) /
+                         cell_w),
+        20, 400));
     const auto rows = static_cast<std::uint16_t>(std::clamp(
         static_cast<int>((static_cast<float>(client.GetHeight()) - (pad * 2.0F)) / line_h), 4,
         150));
@@ -280,18 +285,28 @@ void TerminalCanvas::BuildFrameCommands(uyawa::render::ViewportSize vp) {
             uyawa::render::ColorRgba::FromRgb24(theme.m_ui.m_accent, HasFocus() ? 140U : 220U)});
     }
 
-    // Subtle scrollback thumb when viewing history
+    // Interactive scrollbar track & thumb whenever scrollback history exists
     if (snap.m_scrollback_lines > 0U) {
         const float vh = static_cast<float>(vp.m_height);
+        const float vw = static_cast<float>(vp.m_width);
+        const float sb_w = static_cast<float>(FromDIP(8));
+        const float sb_x = vw - sb_w - 2.0F;
+        m_commands.m_rects.push_back(
+            uyawa::render::RectCmd{sb_x - 1.0F, 0.0F, sb_w + 3.0F, vh, 0.0F,
+                                   uyawa::render::ColorRgba::FromRgb24(theme.m_ui.m_surface, 90U)});
         const float total = static_cast<float>(snap.m_scrollback_lines + snap.m_rows);
         const float thumb_h = std::max(24.0F, (static_cast<float>(snap.m_rows) / total) * vh);
         const float ratio = 1.0F - (static_cast<float>(m_scrollback_offset) /
                                     static_cast<float>(snap.m_scrollback_lines));
         const float thumb_y = std::clamp(ratio, 0.0F, 1.0F) * (vh - thumb_h);
-        const float sb_w = static_cast<float>(FromDIP(6));
-        m_commands.m_rects.push_back(uyawa::render::RectCmd{
-            static_cast<float>(vp.m_width) - sb_w - 2.0F, thumb_y, sb_w, thumb_h, 2.0F,
-            uyawa::render::ColorRgba::FromRgb24(theme.m_ui.m_border_strong, 180U)});
+        const std::uint32_t thumb_rgb = (m_dragging_scrollbar || m_hovering_scrollbar)
+                                            ? theme.m_ui.m_accent
+                                            : theme.m_ui.m_border_strong;
+        const std::uint8_t thumb_alpha =
+            (m_dragging_scrollbar || m_hovering_scrollbar) ? 235U : 195U;
+        m_commands.m_rects.push_back(
+            uyawa::render::RectCmd{sb_x, thumb_y, sb_w, thumb_h, 3.0F,
+                                   uyawa::render::ColorRgba::FromRgb24(thumb_rgb, thumb_alpha)});
     }
 }
 
@@ -357,21 +372,95 @@ void TerminalCanvas::OnSize(wxSizeEvent &evt) {
     evt.Skip();
 }
 
+bool TerminalCanvas::IsPointOnScrollbar(wxPoint pos) const {
+    if (m_screen.ScrollbackCount() == 0U) {
+        return false;
+    }
+    const int w = GetClientSize().GetWidth();
+    const int hit_w = FromDIP(14);
+    return w > hit_w && pos.x >= (w - hit_w);
+}
+
+void TerminalCanvas::UpdateScrollbackFromY(int y) {
+    const std::size_t max_sb = m_screen.ScrollbackCount();
+    if (max_sb == 0U) {
+        m_scrollback_offset = 0U;
+        return;
+    }
+    const float vh = static_cast<float>(std::max(1, GetClientSize().GetHeight()));
+    const float total = static_cast<float>(max_sb + m_rows);
+    const float thumb_h = std::max(24.0F, (static_cast<float>(m_rows) / total) * vh);
+    const float track_span = std::max(1.0F, vh - thumb_h);
+    const float top_ratio =
+        std::clamp((static_cast<float>(y) - (thumb_h * 0.5F)) / track_span, 0.0F, 1.0F);
+    const float sb_ratio = 1.0F - top_ratio;
+    m_scrollback_offset =
+        static_cast<std::size_t>(std::lround(sb_ratio * static_cast<float>(max_sb)));
+    m_scrollback_offset = std::min(m_scrollback_offset, max_sb);
+    Refresh(false);
+}
+
 void TerminalCanvas::OnMouseWheel(wxMouseEvent &evt) {
     const std::size_t max_sb = m_screen.ScrollbackCount();
     if (max_sb == 0U) {
+        m_wheel_accum = 0;
         return;
     }
-    const int delta = (evt.GetWheelRotation() / std::max(1, evt.GetWheelDelta())) * 3;
+    const int wheel_delta = std::max(1, evt.GetWheelDelta());
+    m_wheel_accum += evt.GetWheelRotation();
+    int lines = (m_wheel_accum * 3) / wheel_delta;
+    if (lines != 0) {
+        m_wheel_accum -= (lines * wheel_delta) / 3;
+    } else if (evt.GetWheelRotation() != 0) {
+        // Ensure high-resolution Windows/Wayland trackpad deltas still scroll smoothly.
+        lines = (evt.GetWheelRotation() > 0) ? 1 : -1;
+        m_wheel_accum = 0;
+    }
     const std::ptrdiff_t next =
-        static_cast<std::ptrdiff_t>(m_scrollback_offset) + static_cast<std::ptrdiff_t>(delta);
+        static_cast<std::ptrdiff_t>(m_scrollback_offset) + static_cast<std::ptrdiff_t>(lines);
     m_scrollback_offset = static_cast<std::size_t>(
         std::clamp<std::ptrdiff_t>(next, 0, static_cast<std::ptrdiff_t>(max_sb)));
     Refresh(false);
 }
 
-void TerminalCanvas::OnLeftDown(wxMouseEvent & /*evt*/) {
+void TerminalCanvas::OnLeftDown(wxMouseEvent &evt) {
     SetFocus();
+    if (IsPointOnScrollbar(evt.GetPosition())) {
+        m_dragging_scrollbar = true;
+        if (!HasCapture()) {
+            CaptureMouse();
+        }
+        UpdateScrollbackFromY(evt.GetPosition().y);
+        return;
+    }
+    Refresh(false);
+}
+
+void TerminalCanvas::OnLeftUp(wxMouseEvent & /*evt*/) {
+    if (m_dragging_scrollbar) {
+        m_dragging_scrollbar = false;
+        if (HasCapture()) {
+            ReleaseMouse();
+        }
+        Refresh(false);
+    }
+}
+
+void TerminalCanvas::OnMotion(wxMouseEvent &evt) {
+    if (m_dragging_scrollbar) {
+        UpdateScrollbackFromY(evt.GetPosition().y);
+        return;
+    }
+    const bool over_sb = IsPointOnScrollbar(evt.GetPosition());
+    if (over_sb != m_hovering_scrollbar) {
+        m_hovering_scrollbar = over_sb;
+        SetCursor(wxCursor(over_sb ? wxCURSOR_HAND : wxCURSOR_IBEAM));
+        Refresh(false);
+    }
+}
+
+void TerminalCanvas::OnMouseCaptureLost(wxMouseCaptureLostEvent & /*evt*/) {
+    m_dragging_scrollbar = false;
     Refresh(false);
 }
 
@@ -400,6 +489,33 @@ void TerminalCanvas::OnKeyDown(wxKeyEvent &evt) {
     }
 
     const int key = evt.GetKeyCode();
+
+    // Keyboard scrollback navigation (Shift+PageUp / Shift+PageDown / Shift+Home / Shift+End)
+    if (evt.ShiftDown() && !evt.ControlDown() && !evt.AltDown()) {
+        const std::size_t max_sb = m_screen.ScrollbackCount();
+        const std::size_t page = std::max<std::size_t>(1U, m_rows > 2U ? m_rows - 2U : m_rows);
+        if (key == WXK_PAGEUP) {
+            m_scrollback_offset = std::min(max_sb, m_scrollback_offset + page);
+            Refresh(false);
+            return;
+        }
+        if (key == WXK_PAGEDOWN) {
+            m_scrollback_offset = (m_scrollback_offset > page) ? (m_scrollback_offset - page) : 0U;
+            Refresh(false);
+            return;
+        }
+        if (key == WXK_HOME) {
+            m_scrollback_offset = max_sb;
+            Refresh(false);
+            return;
+        }
+        if (key == WXK_END) {
+            m_scrollback_offset = 0U;
+            Refresh(false);
+            return;
+        }
+    }
+
     m_scrollback_offset = 0U;
 
     if (evt.ControlDown() && evt.ShiftDown() && key == 'V') {

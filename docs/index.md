@@ -1,24 +1,18 @@
-<div class="uyawa-hero" markdown>
-
-<img src="assets/uyawa.png" alt="Uyawa App Icon" class="uyawa-hero__icon" />
-
-<h1 class="uyawa-hero__title">Uyawa</h1>
-<span class="uyawa-hero__badge">v1.0.0 · Magpiny Design Language (MDL v2.0)</span>
-
-<p class="uyawa-hero__tagline">
-  A fast, lightweight text and code editor that opens instantly, stays light on memory,
-  and runs smoothly on both modern GPUs and older CPU-only machines.
-</p>
-
-<div class="uyawa-hero__actions" markdown>
-[Get Started](#getting-started-beginners-experts){ .md-button .md-button--primary }
-[Showcase](#showcase){ .md-button }
-[Write a Plugin](plugin-development.md){ .md-button }
+<div class="uyawa-hero">
+  <img src="assets/uyawa.png" alt="Uyawa App Icon" class="uyawa-hero__icon" />
+  <h1 class="uyawa-hero__title">Uyawa</h1>
+  <p class="uyawa-hero__version">Version 1.0.2 · Linux &amp; Windows</p>
+  <p class="uyawa-hero__tagline">
+    A fast, lightweight text and code editor that opens instantly, stays light on memory,
+    and runs smoothly on both modern GPUs and older CPU-only machines.
+  </p>
+  <div class="uyawa-hero__links">
+    <a href="#getting-started-beginners-experts">Get Started</a>
+    <a href="#showcase">Showcase</a>
+    <a href="plugin-development.md">Write a Plugin</a>
+    <a href="https://github.com/Magpiny/uyawa/releases">Download Releases</a>
+  </div>
 </div>
-
-</div>
-
----
 
 ## About Uyawa
 
@@ -30,7 +24,7 @@ Whether you are opening a single config file, jumping into a multi-million-line 
 
 <div class="uyawa-grid">
   <div class="uyawa-card">
-    <h3>Instant Editing & Huge Files</h3>
+    <h3>Instant Editing &amp; Huge Files</h3>
     <p>Piece-tree rope buffer, multi-cursor editing, code folding, Vim motions, and a 1:1 synchronized minimap that stay responsive even on 1M+ line files.</p>
   </div>
   <div class="uyawa-card">
@@ -42,16 +36,16 @@ Whether you are opening a single config file, jumping into a multi-million-line 
     <p>Tree-sitter syntax highlighting and Microsoft LSP 3.17 diagnostics, hover docs, autocomplete, and F12 navigation for C/C++, Rust, Python, JS/TS, HTML/CSS3, and Qt/QML.</p>
   </div>
   <div class="uyawa-card">
-    <h3>Built-In Terminal & Debugger</h3>
-    <p>Near-instant PTY/ConPTY split terminal, task runner, and integrated C++/Rust debugging panel (<code>gdb</code>, <code>lldb</code>, <code>rust-gdb</code>, <code>rust-lldb</code>).</p>
+    <h3>Built-In Terminal &amp; Debugger</h3>
+    <p>Scrollable PTY/ConPTY split terminal, task runner, and integrated C++/Rust debugging panel (<code>gdb</code>, <code>lldb</code>, <code>rust-gdb</code>, <code>rust-lldb</code>).</p>
   </div>
   <div class="uyawa-card">
-    <h3>Git & Live Markdown</h3>
+    <h3>Git &amp; Live Markdown</h3>
     <p>GitHub-style soft-wrapped Split Diff, <code>+</code>/<code>~</code>/<code>-</code> gutter signs, inline Git Blame, and live Markdown preview with HTML, images, links, and LaTeX math.</p>
   </div>
   <div class="uyawa-card">
-    <h3>Tulivu Themes, i18n & Plugins</h3>
-    <p>10 handcrafted MDL v2.0 dark & light themes, 7 UI languages, and a capability-enforced C99 native plugin ABI with 5 bundled plugins.</p>
+    <h3>Tulivu Themes, i18n &amp; Plugins</h3>
+    <p>10 handcrafted MDL v2.0 dark &amp; light themes, 7 UI languages, and a capability-enforced C99 native plugin ABI with 5 bundled plugins.</p>
   </div>
 </div>
 
@@ -73,9 +67,9 @@ Whether you are opening a single config file, jumping into a multi-million-line 
     </div>
   </div>
   <div class="uyawa-shot">
-    <img src="assets/uyawa_about.png" alt="About Uyawa & Tulivu Themes" />
+    <img src="assets/uyawa_about.png" alt="About Uyawa and Tulivu Themes" />
     <div class="uyawa-shot__caption">
-      <strong>MDL v2.0 & Tulivu Themes</strong> — Consistent native chrome, adaptive dark & light palettes, and HiDPI-aware typography across Linux and Windows.
+      <strong>MDL v2.0 &amp; Tulivu Themes</strong> — Consistent native chrome, adaptive dark &amp; light palettes, and HiDPI-aware typography across Linux and Windows.
     </div>
   </div>
 </div>

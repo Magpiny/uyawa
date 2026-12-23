@@ -18,12 +18,24 @@
 #include <wx/sizer.h>
 #include <wx/statline.h>
 #include <wx/stattext.h>
+#include <wx/stdpaths.h>
 #include <wx/textctrl.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <string_view>
 #include <unordered_map>
 
@@ -51,10 +63,17 @@ namespace fs = std::filesystem;
     const std::string low = to_lower_str(std::string(family));
     return low.find("mono") != std::string::npos || low.find("code") != std::string::npos ||
            low.find("nerd") != std::string::npos || low.find("console") != std::string::npos ||
-           low.find("courier") != std::string::npos || low.find("hack") != std::string::npos ||
-           low.find("meslo") != std::string::npos || low.find("iosevka") != std::string::npos ||
+           low.find("consola") != std::string::npos || low.find("cascadia") != std::string::npos ||
+           low.find("courier") != std::string::npos || low.find("cour") == 0U ||
+           low.find("lucon") == 0U || low.find("fixed") != std::string::npos ||
+           low.find("fira") != std::string::npos || low.find("jetbrains") != std::string::npos ||
+           low.find("hack") != std::string::npos || low.find("meslo") != std::string::npos ||
+           low.find("iosevka") != std::string::npos ||
            low.find("inconsolata") != std::string::npos ||
-           low.find("terminus") != std::string::npos || low.find("pro") != std::string::npos;
+           low.find("terminus") != std::string::npos || low.find("menlo") != std::string::npos ||
+           low.find("monaco") != std::string::npos || low.find("victor") != std::string::npos ||
+           low.find("fantasque") != std::string::npos || low.find("sarasa") != std::string::npos ||
+           low.find("maple") != std::string::npos || low.find("pro") != std::string::npos;
 }
 
 [[nodiscard]] int regular_weight_score(const fs::path &p) {
@@ -75,8 +94,13 @@ namespace fs = std::filesystem;
 
 [[nodiscard]] fs::path locate_bundled_fonts_dir() {
     std::error_code ec;
-    const std::array<fs::path, 3> candidates{{
+    const fs::path exe_dir =
+        fs::path(wxStandardPaths::Get().GetExecutablePath().utf8_string()).parent_path();
+    const std::array<fs::path, 6> candidates{{
+        exe_dir / "assets" / "fonts",
+        exe_dir.parent_path() / "assets" / "fonts",
         fs::current_path(ec) / "assets" / "fonts",
+        exe_dir.parent_path() / "share" / "uyawa" / "fonts",
         fs::path("/usr/share/uyawa/fonts"),
         fs::path("/usr/local/share/uyawa/fonts"),
     }};
@@ -88,6 +112,73 @@ namespace fs = std::filesystem;
     }
     return {};
 }
+
+#ifdef _WIN32
+[[nodiscard]] std::string clean_win_font_display_name(std::string name) {
+    for (const std::string_view suffix : {" (TrueType)", " (OpenType)", " (All res)"}) {
+        if (const auto pos = name.find(suffix); pos != std::string::npos) {
+            name.erase(pos);
+        }
+    }
+    while (!name.empty() && name.back() == ' ') {
+        name.pop_back();
+    }
+    return name;
+}
+
+void enumerate_win_registry_fonts(HKEY root_hive, const fs::path &default_dir,
+                                  std::unordered_map<std::string, SystemFontEntry> &out) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExA(root_hive, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts", 0,
+                      KEY_READ, &key) != ERROR_SUCCESS) {
+        return;
+    }
+    DWORD index = 0;
+    std::array<char, 512> val_name{};
+    std::array<BYTE, 1024> val_data{};
+    std::error_code ec;
+    while (true) {
+        DWORD name_len = static_cast<DWORD>(val_name.size());
+        DWORD data_len = static_cast<DWORD>(val_data.size() - 1U);
+        DWORD type = 0;
+        const LONG rc = RegEnumValueA(key, index++, val_name.data(), &name_len, nullptr, &type,
+                                      val_data.data(), &data_len);
+        if (rc == ERROR_NO_MORE_ITEMS) {
+            break;
+        }
+        if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || data_len == 0) {
+            continue;
+        }
+        val_data[data_len] = 0;
+        const std::string raw_path(reinterpret_cast<const char *>(val_data.data()));
+        fs::path file_path(raw_path);
+        if (file_path.is_relative()) {
+            file_path = default_dir / file_path;
+        }
+        ec.clear();
+        if (!is_scalable_font_ext(file_path) || !fs::is_regular_file(file_path, ec) || ec) {
+            continue;
+        }
+        const std::string family =
+            clean_win_font_display_name(std::string(val_name.data(), name_len));
+        if (family.empty()) {
+            continue;
+        }
+        const bool is_mono =
+            looks_monospace_name(family) || looks_monospace_name(file_path.stem().string());
+        const auto it = out.find(family);
+        if (it == out.end() ||
+            regular_weight_score(file_path) > regular_weight_score(it->second.m_file_path)) {
+            out[family] = SystemFontEntry{
+                .m_family = family,
+                .m_file_path = file_path,
+                .m_is_monospace = is_mono,
+            };
+        }
+    }
+    RegCloseKey(key);
+}
+#endif
 
 }  // namespace
 
@@ -160,14 +251,39 @@ std::vector<SystemFontEntry> enumerate_system_fonts() {
         (void)pclose(pipe);
     }
 #else
-    std::error_code ec;
     const fs::path win_fonts("C:/Windows/Fonts");
-    if (fs::is_directory(win_fonts, ec)) {
-        for (const auto &entry : fs::directory_iterator(win_fonts, ec)) {
+    enumerate_win_registry_fonts(HKEY_LOCAL_MACHINE, win_fonts, best_by_family);
+    enumerate_win_registry_fonts(HKEY_CURRENT_USER, win_fonts, best_by_family);
+
+    // Also scan C:\Windows\Fonts and %LOCALAPPDATA%\Microsoft\Windows\Fonts directly
+    // in case a font was installed without a registry entry (e.g. WinBoat/portable).
+    std::vector<fs::path> scan_dirs{win_fonts};
+    if (const char *local_app = std::getenv("LOCALAPPDATA");
+        local_app != nullptr && local_app[0] != '\0') {
+        scan_dirs.push_back(fs::path(local_app) / "Microsoft" / "Windows" / "Fonts");
+    }
+    std::error_code ec;
+    for (const auto &dir : scan_dirs) {
+        ec.clear();
+        if (!fs::is_directory(dir, ec) || ec) {
+            continue;
+        }
+        for (const auto &entry : fs::directory_iterator(dir, ec)) {
             if (ec) {
                 break;
             }
             if (!is_scalable_font_ext(entry.path())) {
+                continue;
+            }
+            // Skip if this exact file is already registered with a nicer display name.
+            bool already_present = false;
+            for (const auto &[_, existing] : best_by_family) {
+                if (existing.m_file_path == entry.path()) {
+                    already_present = true;
+                    break;
+                }
+            }
+            if (already_present) {
                 continue;
             }
             const std::string stem = entry.path().stem().string();
@@ -288,7 +404,7 @@ void show_font_picker_dialog(wxWindow *parent, const uyawa::theme::ThemeRegistry
 
     auto *root = new wxBoxSizer(wxVERTICAL);
 
-    auto *heading = new wxStaticText(&dlg, wxID_ANY, "Choose Editor & UI Font");
+    auto *heading = new wxStaticText(&dlg, wxID_ANY, "Choose Editor && UI Font");
     wxFont h_font = heading->GetFont();
     h_font.SetPointSize(h_font.GetPointSize() + 2);
     h_font.SetWeight(wxFONTWEIGHT_BOLD);

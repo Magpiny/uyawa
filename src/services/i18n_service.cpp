@@ -15,6 +15,16 @@
 #include <fstream>
 #include <sstream>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace uyawa::services {
 
 namespace {
@@ -59,10 +69,31 @@ namespace fs = std::filesystem;
     return out;
 }
 
+[[nodiscard]] fs::path current_executable_dir() {
+#ifdef _WIN32
+    std::array<wchar_t, 4096> buf{};
+    const DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+    if (len > 0 && len < buf.size()) {
+        return fs::path(std::wstring(buf.data(), len)).parent_path();
+    }
+#else
+    std::error_code ec;
+    const fs::path exe = fs::read_symlink("/proc/self/exe", ec);
+    if (!ec && !exe.empty()) {
+        return exe.parent_path();
+    }
+#endif
+    return {};
+}
+
 [[nodiscard]] fs::path locate_po_dir() {
     std::error_code ec;
+    const fs::path exe_dir = current_executable_dir();
     const fs::path cwd = fs::current_path(ec);
-    const std::array<fs::path, 5> candidates{{
+    const std::array<fs::path, 8> candidates{{
+        exe_dir / "po",
+        exe_dir.parent_path() / "po",
+        exe_dir.parent_path() / "share" / "uyawa" / "po",
         cwd / "po",
         cwd.parent_path() / "po",
         cwd.parent_path().parent_path() / "po",

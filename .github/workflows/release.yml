@@ -110,34 +110,64 @@ jobs:
             wix_arch: arm64
     steps:
       - uses: actions/checkout@v4
-      - name: Install CMake & WiX Toolset v5
+      - name: Install CMake, NSIS & WiX Toolset v5
         shell: pwsh
         run: |
           python -m pip install "cmake>=4.2"
           dotnet tool install --global wix --version 5.0.2
+          wix extension add -g WixToolset.UI.wixext/5.0.2
+          wix extension add -g WixToolset.Util.wixext/5.0.2
+          $nsisDir = @("${env:ProgramFiles(x86)}\NSIS", "${env:ProgramFiles}\NSIS") |
+            Where-Object { Test-Path "$_\makensis.exe" } |
+            Select-Object -First 1
+          if (-not $nsisDir) {
+            choco install nsis -y --no-progress
+          }
       - name: Build Hardened Windows ${{ matrix.arch }} Binary
         shell: pwsh
         run: |
           cmake -S . -B build/win-${{ matrix.arch }} -A ${{ matrix.cmake_arch }} `
-            -DUYAWA_ENABLE_HARDENING=ON -DUYAWA_BUILD_GUI=ON -DUYAWA_BUILD_TESTS=OFF
+            -DUYAWA_ENABLE_HARDENING=ON -DUYAWA_BUILD_GUI=ON -DUYAWA_BUILD_TESTS=OFF `
+            -DCPACK_PACKAGE_VERSION="$env:UYAWA_VERSION"
           cmake --build build/win-${{ matrix.arch }} --config Release --parallel
-      - name: Package EXE, ZIP & MSI (uyawa-${{ needs.version.outputs.version }}-windows-${{ matrix.arch }})
+      - name: Package NSIS Setup EXE, WiX MSI & Portable ZIP (uyawa-${{ needs.version.outputs.version }}-windows-${{ matrix.arch }})
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $ver = $env:UYAWA_VERSION
           $base = "uyawa-$ver-windows-${{ matrix.arch }}"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          # 1. Portable ZIP bundle (uyawa.exe + assets + po + plugins + LICENSE)
           $stage = "build/stage-${{ matrix.arch }}"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "build/win-${{ matrix.arch }}/Release/uyawa.exe" "dist/$base.exe"
-          Copy-Item "build/win-${{ matrix.arch }}/Release/uyawa.exe" "$stage/$base.exe"
+          Copy-Item "build/win-${{ matrix.arch }}/Release/uyawa.exe" "$stage/uyawa.exe"
           Copy-Item -Recurse assets "$stage/assets"
           Copy-Item -Recurse po "$stage/po"
+          if (Test-Path "build/win-${{ matrix.arch }}/plugins") {
+            Copy-Item -Recurse "build/win-${{ matrix.arch }}/plugins" "$stage/plugins"
+          }
           Copy-Item LICENSE "$stage/LICENSE"
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/$base.zip" -Force
-          wix build packaging/windows/uyawa.wxs -arch ${{ matrix.wix_arch }} `
-            -d BuildDir="build\win-${{ matrix.arch }}\Release" `
-            -o "dist/$base.msi"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/$base-portable.zip" -CompressionLevel Optimal -Force
+
+          # 2. NSIS (.exe) & WiX (.msi) interactive Windows installers via CPack
+          $nsisDir = @("${env:ProgramFiles(x86)}\NSIS", "${env:ProgramFiles}\NSIS") |
+            Where-Object { Test-Path "$_\makensis.exe" } |
+            Select-Object -First 1
+          if ($nsisDir) { $env:PATH = "$nsisDir;$env:PATH" }
+
+          Push-Location "build/win-${{ matrix.arch }}"
+          cpack -G "NSIS;WIX" -C Release
+          if ($LASTEXITCODE -ne 0) { throw "CPack NSIS/WIX failed with exit code $LASTEXITCODE" }
+          Pop-Location
+
+          $setupExe = Get-ChildItem "build/win-${{ matrix.arch }}" -Filter "Uyawa-*.exe" | Select-Object -First 1
+          $setupMsi = Get-ChildItem "build/win-${{ matrix.arch }}" -Filter "Uyawa-*.msi" | Select-Object -First 1
+          if (-not $setupExe) { throw "Missing NSIS .exe installer from CPack" }
+          if (-not $setupMsi) { throw "Missing WiX .msi installer from CPack" }
+          Copy-Item $setupExe.FullName "dist/$base-setup.exe"
+          Copy-Item $setupMsi.FullName "dist/$base.msi"
+          Get-ChildItem dist
       - uses: actions/upload-artifact@v4
         with:
           name: windows-${{ matrix.arch }}

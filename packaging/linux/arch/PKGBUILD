@@ -1,6 +1,6 @@
 # Maintainer: Wanjare (Magpiny) <wanjare@magpiny.dev>
 pkgname=uyawa
-pkgver=1.0.0
+pkgver=1.0.2
 pkgrel=1
 pkgdesc="Fast, lightweight native C++23 text and code editor for GPU and legacy CPU"
 arch=('x86_64' 'aarch64')

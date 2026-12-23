@@ -63,8 +63,14 @@ class TerminalCanvas final : public wxWindow {
     void OnSize(wxSizeEvent &evt);
     void OnMouseWheel(wxMouseEvent &evt);
     void OnLeftDown(wxMouseEvent &evt);
+    void OnLeftUp(wxMouseEvent &evt);
+    void OnMotion(wxMouseEvent &evt);
+    void OnMouseCaptureLost(wxMouseCaptureLostEvent &evt);
     void OnKeyDown(wxKeyEvent &evt);
     void OnChar(wxKeyEvent &evt);
+
+    [[nodiscard]] bool IsPointOnScrollbar(wxPoint pos) const;
+    void UpdateScrollbackFromY(int y);
 
     const uyawa::theme::ThemeRegistry *m_registry{nullptr};
     TerminalCloseCallback m_on_shell_exit;
@@ -83,6 +89,9 @@ class TerminalCanvas final : public wxWindow {
     std::uint16_t m_cols{80};
     std::uint16_t m_rows{24};
     std::size_t m_scrollback_offset{0};
+    int m_wheel_accum{0};
+    bool m_dragging_scrollbar{false};
+    bool m_hovering_scrollbar{false};
     std::atomic<bool> m_repaint_pending{false};
     std::shared_ptr<std::atomic<bool>> m_alive{std::make_shared<std::atomic<bool>>(true)};
 };

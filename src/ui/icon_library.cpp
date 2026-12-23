@@ -122,10 +122,11 @@ wxBitmapBundle render_tinted_svg(UiIconId id, std::uint32_t rgb24, wxSize logica
                            : (target_px <= 128) ? 128
                                                 : 256;
         const std::string sub = std::format("hicolor/{0}x{0}/apps/dev.magpiny.uyawa.png", bucket);
-        const std::array<std::filesystem::path, 6> candidates{{
-            cwd / "assets" / "icons" / sub,
+        const std::array<std::filesystem::path, 7> candidates{{
             exe_dir / "assets" / "icons" / sub,
+            cwd / "assets" / "icons" / sub,
             exe_dir.parent_path().parent_path() / "assets" / "icons" / sub,
+            exe_dir / "assets" / "icons" / "uyawa.png",
             cwd / "assets" / "icons" / "uyawa.png",
             exe_dir.parent_path() / "share" / "uyawa" / "icons" / sub,
             std::filesystem::path("/usr/share/icons") / sub,

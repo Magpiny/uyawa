@@ -1,6 +1,6 @@
 // /////////////////////////////////////////////////////////////////////////////
 // Name:        src/main.cpp
-// Purpose:     Uyawa v1.0.0 application entry point & CLI file launcher
+// Purpose:     Uyawa v1.0.2 application entry point & CLI file launcher
 // Author:      Wanjare <wanjare@magpiny.dev>
 // Created:     2026-12-21
 // Copyright:   (c) 2026 Magpiny. All rights reserved.
@@ -29,39 +29,30 @@ namespace uyawa::ui {
 namespace {
 
 #ifndef _WIN32
-/// @brief Ensures Wayland/XDG compositors resolve `dev.magpiny.uyawa` titlebar & dock icon.
+/// @brief Cleans up any legacy NoDisplay=true user desktop override so system
+///        packages (/usr/share/applications/dev.magpiny.uyawa.desktop) stay visible
+///        in application launchers and software centers.
 void ensure_linux_desktop_icon_installed() {
     const char *home = std::getenv("HOME");
     if (home == nullptr || home[0] == '\0') {
         return;
     }
     std::error_code ec;
-    const std::filesystem::path data_home = std::filesystem::path(home) / ".local" / "share";
-    const std::filesystem::path icon_dir = data_home / "icons" / "hicolor" / "scalable" / "apps";
-    const std::filesystem::path apps_dir = data_home / "applications";
-    const std::filesystem::path icon_dest = icon_dir / "dev.magpiny.uyawa.svg";
-    const std::filesystem::path desktop_dest = apps_dir / "dev.magpiny.uyawa.desktop";
-
-    const std::filesystem::path local_svg =
-        std::filesystem::current_path(ec) / "assets" / "icons" / "uyawa.svg";
-    if (!ec && std::filesystem::is_regular_file(local_svg, ec) &&
-        !std::filesystem::exists(icon_dest, ec)) {
-        std::filesystem::create_directories(icon_dir, ec);
-        std::filesystem::copy_file(local_svg, icon_dest,
-                                   std::filesystem::copy_options::overwrite_existing, ec);
-    }
-    if (!std::filesystem::exists(desktop_dest, ec)) {
-        std::filesystem::create_directories(apps_dir, ec);
-        std::ofstream ofs(desktop_dest);
-        if (ofs) {
-            ofs << "[Desktop Entry]\n"
-                   "Type=Application\n"
-                   "Name=Uyawa\n"
-                   "Comment=High-speed GPU/CPU code editor\n"
-                   "Icon=dev.magpiny.uyawa\n"
-                   "StartupWMClass=dev.magpiny.uyawa\n"
-                   "Categories=Development;TextEditor;\n"
-                   "NoDisplay=true\n";
+    const std::filesystem::path user_desktop = std::filesystem::path(home) / ".local" / "share" /
+                                               "applications" / "dev.magpiny.uyawa.desktop";
+    if (std::filesystem::is_regular_file(user_desktop, ec) && !ec) {
+        std::ifstream ifs(user_desktop);
+        std::string line;
+        bool has_no_display = false;
+        while (std::getline(ifs, line)) {
+            if (line.find("NoDisplay=true") != std::string::npos) {
+                has_no_display = true;
+                break;
+            }
+        }
+        ifs.close();
+        if (has_no_display) {
+            std::filesystem::remove(user_desktop, ec);
         }
     }
 }
@@ -88,7 +79,7 @@ bool UyawaApp::OnInit() {
 
     const auto cli = uyawa::platform::parse_cli_args(arg_views);
     if (cli.m_show_version) {
-        std::puts("uyawa 1.0.0 (ISO C++23 · MDL v2.0 · wxWidgets 3.4)");
+        std::puts("uyawa 1.0.2 (ISO C++23 · MDL v2.0 · wxWidgets 3.4)");
         m_exit_immediately = true;
         return true;
     }
@@ -110,7 +101,7 @@ bool UyawaApp::OnInit() {
 #endif
     wxInitAllImageHandlers();
 
-    auto *frame = new MainFrame("Uyawa 1.0.0", cli.m_force_software);
+    auto *frame = new MainFrame("Uyawa 1.0.2", cli.m_force_software);
     if (cli.m_diff_pair.has_value()) {
         frame->OpenDiffFiles(cli.m_diff_pair->first, cli.m_diff_pair->second);
     } else if (!cli.m_targets.empty()) {

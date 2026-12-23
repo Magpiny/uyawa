@@ -34,6 +34,11 @@ function(uyawa_add_native_plugin name source_file)
             "${CMAKE_CURRENT_SOURCE_DIR}/${name}/plugin.json"
             "$<TARGET_FILE_DIR:uyawa_plugin_${name}>/plugin.json"
     )
+    if(WIN32)
+        install(TARGETS uyawa_plugin_${name} RUNTIME DESTINATION bin/plugins/${name})
+        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/${name}/plugin.json"
+                DESTINATION bin/plugins/${name})
+    endif()
 endfunction()
 
 uyawa_add_native_plugin(wakatime wakatime/wakatime_plugin.c)

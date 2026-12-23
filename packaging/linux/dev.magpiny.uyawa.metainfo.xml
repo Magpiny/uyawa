@@ -2,19 +2,45 @@
 <component type="desktop-application">
   <id>dev.magpiny.uyawa</id>
   <name>Uyawa</name>
-  <summary>Blazing-fast, low-memory C++23 GPU/CPU code editor</summary>
+  <summary>Fast, lightweight text and code editor</summary>
   <metadata_license>Apache-2.0</metadata_license>
   <project_license>Apache-2.0</project_license>
+  <developer id="dev.magpiny">
+    <name>Magpiny</name>
+  </developer>
+  <url type="homepage">https://magpiny.github.io/uyawa/</url>
+  <url type="bugtracker">https://github.com/Magpiny/uyawa/issues</url>
+  <icon type="stock">dev.magpiny.uyawa</icon>
+  <categories>
+    <category>Development</category>
+    <category>TextEditor</category>
+    <category>IDE</category>
+  </categories>
   <description>
     <p>
-      Uyawa is a native ISO C++23 code editor featuring a cache-aligned B-Tree SumTree
-      text buffer, HarfBuzz/FreeType master glyph atlas, hardware GPU rendering with a
-      pixel-identical SIMD CPU compositor for legacy hardware, dynamic wxAUI docking,
-      Tree-sitter incremental parsing, and a built-in async LSP 3.17 client.
+      Uyawa is a fast, lightweight native text and code editor built to open instantly,
+      use minimal memory, and stay smooth on both modern GPUs and older CPU-only machines.
+    </p>
+    <p>
+      Features include Tree-sitter syntax highlighting, Microsoft LSP 3.17 intelligence,
+      an integrated scrollable split terminal, GitHub-style Split Diff, Vim mode, a 1:1
+      minimap, live Markdown preview, 10 adaptive Tulivu themes, 7 UI languages, and
+      native C99 plugins.
     </p>
   </description>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Uyawa Editor Workspace with live LSP diagnostics, minimap, and terminal</caption>
+      <image>https://raw.githubusercontent.com/Magpiny/uyawa/main/assets/uyawa_editor.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Clean Welcome Screen</caption>
+      <image>https://raw.githubusercontent.com/Magpiny/uyawa/main/assets/uyawa_home.png</image>
+    </screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1" />
   <launchable type="desktop-id">dev.magpiny.uyawa.desktop</launchable>
   <releases>
-    <release version="1.0.0" date="2026-12-21"/>
+    <release version="1.0.2" date="2026-12-23"/>
   </releases>
 </component>

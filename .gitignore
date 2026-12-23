@@ -4,6 +4,9 @@ out/
 cmake-build-*/
 site/
 
+## commit texts
+commit_mssg.txt
+
 # IDE & Editor metadata
 .vscode/
 .idea/
@@ -28,3 +31,4 @@ libs/*/
 *.pkg.tar.zst
 
 UYAWA_SPECIFICATION.md
+commit_mssg.txt
