@@ -1,6 +1,0 @@
-release: Uyawa v1.0.3 — LTO, Windows terminal exit & per-pane split close
-
-- Fix Windows ConPTY hanging on shell exit using non-blocking pipe/process polling
-- Close split terminal panes one by one via exit, Ctrl+Shift+W, or Close
-- Enable Release Link-Time Optimization (LTO) across GCC, Clang, and MSVC
-- Switch clangd to disk PCH storage to slash background LSP memory usage
