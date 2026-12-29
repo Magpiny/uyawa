@@ -150,11 +150,9 @@ ShapedLine LineShaperCache::ShapeUncached(const FontManager &fonts, std::string_
         return out;
     }
 
-    const std::array<hb_feature_t, 4> enable_lig_features{{
+    const std::array<hb_feature_t, 2> enable_lig_features{{
         {HB_TAG('l', 'i', 'g', 'a'), 1U, 0U, static_cast<unsigned int>(-1)},
         {HB_TAG('c', 'a', 'l', 't'), 1U, 0U, static_cast<unsigned int>(-1)},
-        {HB_TAG('c', 'l', 'i', 'g'), 1U, 0U, static_cast<unsigned int>(-1)},
-        {HB_TAG('d', 'l', 'i', 'g'), 1U, 0U, static_cast<unsigned int>(-1)},
     }};
     const std::array<hb_feature_t, 2> no_lig_features{{
         {HB_TAG('l', 'i', 'g', 'a'), 0U, 0U, static_cast<unsigned int>(-1)},
@@ -162,7 +160,7 @@ ShapedLine LineShaperCache::ShapeUncached(const FontManager &fonts, std::string_
     }};
     const hb_feature_t *feat_ptr =
         (ligatures == LigatureMode::DISABLED) ? no_lig_features.data() : enable_lig_features.data();
-    const unsigned int feat_len = (ligatures == LigatureMode::DISABLED) ? 2U : 4U;
+    const unsigned int feat_len = 2U;
 
     // Partition slice into maximal runs sharing the same resolved fallback FontFaceId,
     // expanding hard tab ('\t') characters to clean tab-stop whitespace (zero .notdef tofu boxes).
@@ -172,7 +170,8 @@ ShapedLine LineShaperCache::ShapeUncached(const FontManager &fonts, std::string_
 
     std::size_t pos = 0U;
     while (pos < slice.size()) {
-        if (slice[pos] == '\t') {
+        const auto raw_ch = static_cast<unsigned char>(slice[pos]);
+        if (raw_ch == '\t') {
             const float rem = std::fmod(out.m_total_advance, tab_w);
             const float adv = (tab_w - rem < 0.5F) ? tab_w : (tab_w - rem);
             ShapedGlyph g;
@@ -185,13 +184,20 @@ ShapedLine LineShaperCache::ShapeUncached(const FontManager &fonts, std::string_
             ++pos;
             continue;
         }
+        // Skip stray non-printable ASCII control bytes (e.g. \r in CRLF lines) so fonts
+        // never emit unfamiliar .notdef / control-picture glyphs in GPU or CPU mode.
+        if (raw_ch < 0x20U || raw_ch == 0x7FU) {
+            ++pos;
+            continue;
+        }
 
         const std::size_t run_start = pos;
         const std::uint32_t first_cp = next_utf8_codepoint(slice, pos);
         const FontFaceId run_face = fonts.ResolveFaceForCodepoint(first_cp);
 
         while (pos < slice.size()) {
-            if (slice[pos] == '\t') {
+            const auto next_raw = static_cast<unsigned char>(slice[pos]);
+            if (next_raw < 0x20U || next_raw == 0x7FU) {
                 break;
             }
             const std::size_t save_pos = pos;

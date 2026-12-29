@@ -70,7 +70,7 @@ EditorCanvas::EditorCanvas(wxWindow *parent, const uyawa::theme::ThemeRegistry &
       m_registry(&registry),
       m_bus(std::move(initial_buffer)),
       m_on_caret_changed(std::move(on_caret_changed)),
-      m_atlas(1024U, 256U) {
+      m_atlas(2048U, 256U) {
     SetBackgroundStyle(wxBG_STYLE_PAINT);
     SetCursor(wxCursor(wxCURSOR_IBEAM));
     InitializeFonts();
@@ -223,6 +223,21 @@ bool EditorCanvas::EnsureGpuInitialized() {
     if (!m_gl_context->SetCurrent(*m_gl_surface)) {
         FallbackToCpuBackend();
         return false;
+    }
+
+    // Disable blocking EGL VSync inside wxEVT_PAINT: GTK3/Wayland already paces
+    // paints via GdkFrameClock, so eglSwapInterval(1) can stall subsurface commits
+    // when pointer focus crosses between wxGLCanvas and GTK3 sibling widgets.
+    using EglGetCurrentDisplayFn = void *(*)();
+    using EglSwapIntervalFn = int (*)(void *, int);
+    static auto egl_get_dpy =
+        reinterpret_cast<EglGetCurrentDisplayFn>(dlsym(RTLD_DEFAULT, "eglGetCurrentDisplay"));
+    static auto egl_swap_interval =
+        reinterpret_cast<EglSwapIntervalFn>(dlsym(RTLD_DEFAULT, "eglSwapInterval"));
+    if (egl_get_dpy != nullptr && egl_swap_interval != nullptr) {
+        if (void *dpy = egl_get_dpy(); dpy != nullptr) {
+            (void)egl_swap_interval(dpy, 0);
+        }
     }
 
     const char *raw_renderer = reinterpret_cast<const char *>(glGetString(GL_RENDERER));
@@ -2205,8 +2220,12 @@ void EditorCanvas::OnMouseMove(wxMouseEvent &evt) {
     const auto mm_rect = ComputeMinimapRect(GetClientSize());
     const bool over_mm = !mm_rect.IsEmpty() && mm_rect.Contains(pt);
     const bool over_gutter = GutterWidthPx() > 0.0F && static_cast<float>(pt.x) < GutterWidthPx();
-    InputSurface()->SetCursor(
-        wxCursor((over_sb || over_hsb || over_mm || over_gutter) ? wxCURSOR_HAND : wxCURSOR_IBEAM));
+    const wxStockCursor desired_cursor =
+        (over_sb || over_hsb || over_mm || over_gutter) ? wxCURSOR_HAND : wxCURSOR_IBEAM;
+    if (desired_cursor != m_cursor_kind) {
+        m_cursor_kind = desired_cursor;
+        InputSurface()->SetCursor(wxCursor(desired_cursor));
+    }
     if (over_sb != m_hover_scrollbar || over_hsb != m_hover_hscrollbar ||
         over_mm != m_hover_minimap || over_gutter != m_hover_gutter) {
         m_hover_scrollbar = over_sb;
@@ -2229,7 +2248,10 @@ void EditorCanvas::OnMouseLeave(wxMouseEvent & /*evt*/) {
         m_hover_scrollbar = false;
         m_hover_hscrollbar = false;
         m_hover_gutter = false;
-        InputSurface()->SetCursor(wxCursor(wxCURSOR_IBEAM));
+        if (m_cursor_kind != wxCURSOR_IBEAM) {
+            m_cursor_kind = wxCURSOR_IBEAM;
+            InputSurface()->SetCursor(wxCursor(wxCURSOR_IBEAM));
+        }
         Refresh(false);
     }
 }
@@ -2322,6 +2344,124 @@ void EditorCanvas::OnKeyDown(wxKeyEvent &evt) {
         if (key == WXK_DOWN) {
             MoveLineDown();
             return;
+        }
+    }
+
+    // QoL: Ctrl+/ toggles line comments across the active line or selection.
+    if (evt.ControlDown() && !evt.AltDown() && (key == '/' || key == WXK_NUMPAD_DIVIDE)) {
+        std::string prefix = "// ";
+        if (m_language == uyawa::syntax::LanguageId::PYTHON ||
+            m_language == uyawa::syntax::LanguageId::ELIXIR ||
+            m_language == uyawa::syntax::LanguageId::R) {
+            prefix = "# ";
+        } else if (m_language == uyawa::syntax::LanguageId::SQL) {
+            prefix = "-- ";
+        }
+        const auto sel = m_bus.Selections().Primary();
+        const auto p0 = m_bus.Buffer().ByteToPoint(sel.Start());
+        const auto p1 = m_bus.Buffer().ByteToPoint(sel.End());
+        if (p0 && p1) {
+            const std::uint32_t start_row = p0->m_row;
+            const std::uint32_t end_row = p1->m_row;
+            const auto first_r = m_bus.Buffer().LineByteRange(start_row);
+            const auto last_r = m_bus.Buffer().LineByteRange(end_row);
+            if (first_r && last_r) {
+                bool all_commented = true;
+                std::vector<std::string> lines;
+                lines.reserve(end_row - start_row + 1U);
+                const std::string_view bare_prefix =
+                    prefix.ends_with(' ') ? std::string_view(prefix).substr(0U, prefix.size() - 1U)
+                                          : std::string_view(prefix);
+                for (std::uint32_t r = start_row; r <= end_row; ++r) {
+                    std::string lt = m_bus.Buffer().LineText(r).value_or(std::string{});
+                    std::size_t ws = 0U;
+                    while (ws < lt.size() && (lt[ws] == ' ' || lt[ws] == '\t')) {
+                        ++ws;
+                    }
+                    if (ws < lt.size() &&
+                        !std::string_view(lt).substr(ws).starts_with(bare_prefix)) {
+                        all_commented = false;
+                    }
+                    lines.push_back(std::move(lt));
+                }
+                std::string rebuilt;
+                for (std::size_t i = 0U; i < lines.size(); ++i) {
+                    std::string &lt = lines[i];
+                    std::size_t ws = 0U;
+                    while (ws < lt.size() && (lt[ws] == ' ' || lt[ws] == '\t')) {
+                        ++ws;
+                    }
+                    if (all_commented) {
+                        if (std::string_view(lt).substr(ws).starts_with(prefix)) {
+                            lt.erase(ws, prefix.size());
+                        } else if (std::string_view(lt).substr(ws).starts_with(bare_prefix)) {
+                            lt.erase(ws, bare_prefix.size());
+                        }
+                    } else if (ws < lt.size() || lines.size() == 1U) {
+                        lt.insert(ws, prefix);
+                    }
+                    if (i > 0U) {
+                        rebuilt.push_back('\n');
+                    }
+                    rebuilt.append(lt);
+                }
+                m_bus.Selections().SetSingle(
+                    uyawa::core::Selection::Span(first_r->m_start, last_r->m_end));
+                (void)m_bus.Dispatch(CommandId::INSERT_TEXT, CommandPayload{.m_text = rebuilt});
+                NotifyCaret();
+                Refresh(false);
+            }
+        }
+        return;
+    }
+
+    // QoL: Alt+Shift+Down duplicates the active line below; Alt+Up / Alt+Down moves it.
+    if (evt.AltDown() && !evt.ControlDown() && (key == WXK_UP || key == WXK_DOWN)) {
+        const auto pt = m_bus.Buffer().ByteToPoint(m_bus.Selections().Primary().m_head);
+        const std::size_t total_lines = m_bus.Buffer().LineCount();
+        if (pt && total_lines > 0U) {
+            const std::uint32_t row = pt->m_row;
+            if (evt.ShiftDown() && key == WXK_DOWN) {
+                if (const auto lr = m_bus.Buffer().LineByteRange(row); lr) {
+                    const std::string line = m_bus.Buffer().LineText(row).value_or(std::string{});
+                    m_bus.Selections().SetSingle(uyawa::core::Selection::Caret(lr->m_end));
+                    (void)m_bus.Dispatch(CommandId::INSERT_TEXT,
+                                         CommandPayload{.m_text = "\n" + line});
+                    NotifyCaret();
+                    Refresh(false);
+                }
+                return;
+            }
+            if (!evt.ShiftDown()) {
+                const bool move_up = (key == WXK_UP && row > 0U);
+                const bool move_down =
+                    (key == WXK_DOWN && static_cast<std::size_t>(row + 1U) < total_lines);
+                if (move_up || move_down) {
+                    const std::uint32_t r0 = move_up ? (row - 1U) : row;
+                    const std::uint32_t r1 = r0 + 1U;
+                    const auto lr0 = m_bus.Buffer().LineByteRange(r0);
+                    const auto lr1 = m_bus.Buffer().LineByteRange(r1);
+                    if (lr0 && lr1) {
+                        const std::string s0 = m_bus.Buffer().LineText(r0).value_or(std::string{});
+                        const std::string s1 = m_bus.Buffer().LineText(r1).value_or(std::string{});
+                        m_bus.Selections().SetSingle(
+                            uyawa::core::Selection::Span(lr0->m_start, lr1->m_end));
+                        (void)m_bus.Dispatch(CommandId::INSERT_TEXT,
+                                             CommandPayload{.m_text = s1 + "\n" + s0});
+                        const std::uint32_t target_row = move_up ? r0 : r1;
+                        if (const auto new_lr = m_bus.Buffer().LineByteRange(target_row); new_lr) {
+                            const auto new_col = std::min<std::size_t>(
+                                pt->m_column, new_lr->m_end - new_lr->m_start);
+                            m_bus.Selections().SetSingle(
+                                uyawa::core::Selection::Caret(new_lr->m_start + new_col));
+                        }
+                        EnsurePrimaryCaretVisible();
+                        NotifyCaret();
+                        Refresh(false);
+                    }
+                }
+                return;
+            }
         }
     }
 

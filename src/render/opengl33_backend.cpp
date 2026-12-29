@@ -270,6 +270,12 @@ struct OpenGL33Backend::Impl {
     GLuint m_squiggle_prog{0};
     GLuint m_glyph_r8_prog{0};
     GLuint m_glyph_rgba_prog{0};
+    GLint m_rect_u_viewport{-1};
+    GLint m_squiggle_u_viewport{-1};
+    GLint m_glyph_r8_u_viewport{-1};
+    GLint m_glyph_r8_u_atlas{-1};
+    GLint m_glyph_rgba_u_viewport{-1};
+    GLint m_glyph_rgba_u_atlas{-1};
     GLuint m_rect_vao{0};
     GLuint m_squiggle_vao{0};
     GLuint m_glyph_vao{0};
@@ -346,6 +352,14 @@ auto OpenGL33Backend::Create(GlProcAddressFn proc_loader)
         impl.m_glyph_rgba_prog == 0U) {
         return std::unexpected(RenderError::BACKEND_INIT_FAILED);
     }
+
+    impl.m_rect_u_viewport = impl.m_gl.GetUniformLocation(impl.m_rect_prog, "u_viewport");
+    impl.m_squiggle_u_viewport = impl.m_gl.GetUniformLocation(impl.m_squiggle_prog, "u_viewport");
+    impl.m_glyph_r8_u_viewport = impl.m_gl.GetUniformLocation(impl.m_glyph_r8_prog, "u_viewport");
+    impl.m_glyph_r8_u_atlas = impl.m_gl.GetUniformLocation(impl.m_glyph_r8_prog, "u_atlas");
+    impl.m_glyph_rgba_u_viewport =
+        impl.m_gl.GetUniformLocation(impl.m_glyph_rgba_prog, "u_viewport");
+    impl.m_glyph_rgba_u_atlas = impl.m_gl.GetUniformLocation(impl.m_glyph_rgba_prog, "u_atlas");
 
     impl.m_gl.GenBuffers(1, &impl.m_instance_vbo);
 
@@ -537,7 +551,7 @@ void OpenGL33Backend::SubmitCommands(const FrameCommandList &commands, const Gly
                                 static_cast<float>(r.m_color.m_a) / 255.0F});
         }
         gl.UseProgram(impl.m_rect_prog);
-        gl.Uniform2f(gl.GetUniformLocation(impl.m_rect_prog, "u_viewport"), vw, vh);
+        gl.Uniform2f(impl.m_rect_u_viewport, vw, vh);
         gl.BindVertexArray(impl.m_rect_vao);
         gl.BindBuffer(GL_ARRAY_BUFFER, impl.m_instance_vbo);
         gl.BufferData(GL_ARRAY_BUFFER,
@@ -561,7 +575,7 @@ void OpenGL33Backend::SubmitCommands(const FrameCommandList &commands, const Gly
                                     static_cast<float>(s.m_color.m_a) / 255.0F});
         }
         gl.UseProgram(impl.m_squiggle_prog);
-        gl.Uniform2f(gl.GetUniformLocation(impl.m_squiggle_prog, "u_viewport"), vw, vh);
+        gl.Uniform2f(impl.m_squiggle_u_viewport, vw, vh);
         gl.BindVertexArray(impl.m_squiggle_vao);
         gl.BindBuffer(GL_ARRAY_BUFFER, impl.m_instance_vbo);
         gl.BufferData(
@@ -590,8 +604,8 @@ void OpenGL33Backend::SubmitCommands(const FrameCommandList &commands, const Gly
                 static_cast<float>(g.m_color.m_a) / 255.0F});
         }
         gl.UseProgram(impl.m_glyph_r8_prog);
-        gl.Uniform2f(gl.GetUniformLocation(impl.m_glyph_r8_prog, "u_viewport"), vw, vh);
-        gl.Uniform1i(gl.GetUniformLocation(impl.m_glyph_r8_prog, "u_atlas"), 0);
+        gl.Uniform2f(impl.m_glyph_r8_u_viewport, vw, vh);
+        gl.Uniform1i(impl.m_glyph_r8_u_atlas, 0);
         gl.ActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, impl.m_atlas_r8_tex);
         gl.BindVertexArray(impl.m_glyph_vao);
@@ -618,8 +632,8 @@ void OpenGL33Backend::SubmitCommands(const FrameCommandList &commands, const Gly
                 static_cast<float>(g.m_src_y + g.m_height) * inv_dim, 1.0F, 1.0F, 1.0F, 1.0F});
         }
         gl.UseProgram(impl.m_glyph_rgba_prog);
-        gl.Uniform2f(gl.GetUniformLocation(impl.m_glyph_rgba_prog, "u_viewport"), vw, vh);
-        gl.Uniform1i(gl.GetUniformLocation(impl.m_glyph_rgba_prog, "u_atlas"), 0);
+        gl.Uniform2f(impl.m_glyph_rgba_u_viewport, vw, vh);
+        gl.Uniform1i(impl.m_glyph_rgba_u_atlas, 0);
         gl.ActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, impl.m_atlas_rgba_tex);
         gl.BindVertexArray(impl.m_glyph_vao);

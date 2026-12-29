@@ -757,8 +757,22 @@ void TerminalPanel::ClosePane(TerminalCanvas *pane) {
 }
 
 void TerminalPanel::EnsureStarted(const std::filesystem::path &working_dir) {
+    const std::filesystem::path target = working_dir.empty() ? m_last_cwd : working_dir;
+    if (!m_canvas->IsRunning() || (!target.empty() && target != m_last_cwd && !IsShownOnScreen())) {
+        RestartShell(target);
+    } else if (!target.empty()) {
+        m_last_cwd = target;
+    }
+}
+
+void TerminalPanel::SyncWorkspaceDir(const std::filesystem::path &working_dir) {
+    if (working_dir.empty() || working_dir == m_last_cwd) {
+        return;
+    }
     m_last_cwd = working_dir;
-    if (!m_canvas->IsRunning()) {
+    // If the terminal is hidden (pre-warmed idle shell) or not running, restart it in the
+    // newly opened workspace folder so opening Ctrl+` lands directly inside the project.
+    if (!IsShownOnScreen() || !m_canvas->IsRunning()) {
         RestartShell(working_dir);
     }
 }

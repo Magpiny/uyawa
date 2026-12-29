@@ -1721,6 +1721,9 @@ void MainFrame::OpenWorkspaceFolder(const std::filesystem::path &folder_path) {
     if (m_debug_panel != nullptr) {
         m_debug_panel->SetWorkspaceRoot(dir);
     }
+    if (m_terminal != nullptr) {
+        m_terminal->SyncWorkspaceDir(dir);
+    }
     m_workspace_indexer.StartScan(dir);
     m_lsp_manager.SetWorkspaceRoot(dir);
     RefreshGitBranch();
@@ -3076,6 +3079,9 @@ void MainFrame::RestoreLastSession() {
         }
         m_workspace_indexer.StartScan(sess.m_workspace_root);
         m_lsp_manager.SetWorkspaceRoot(sess.m_workspace_root);
+        if (m_terminal != nullptr) {
+            m_terminal->SyncWorkspaceDir(sess.m_workspace_root);
+        }
         RefreshGitBranch();
     }
 

@@ -242,6 +242,7 @@ class EditorCanvas final : public wxWindow {
     bool m_hover_hscrollbar{false};
     bool m_hover_minimap{false};
     bool m_hover_gutter{false};
+    wxStockCursor m_cursor_kind{wxCURSOR_IBEAM};
     VimModeState m_vim_state{VimModeState::NORMAL};
     char m_vim_pending_op{'\0'};
     std::jthread m_blame_thread;

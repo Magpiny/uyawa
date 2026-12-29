@@ -105,6 +105,7 @@ class TerminalPanel final : public wxPanel {
     ~TerminalPanel() override = default;
 
     void EnsureStarted(const std::filesystem::path &working_dir);
+    void SyncWorkspaceDir(const std::filesystem::path &working_dir);
     void RestartShell(const std::filesystem::path &working_dir);
     void RunCommand(std::string_view command, const std::filesystem::path &working_dir);
     void ClearTerminal();

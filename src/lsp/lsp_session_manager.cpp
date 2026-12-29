@@ -80,9 +80,13 @@ std::optional<std::filesystem::path> find_executable_on_path(std::string_view ex
                 return candidate;
             }
 #ifdef _WIN32
-            const std::filesystem::path exe_cand = dir / (std::string(executable_name) + ".exe");
-            if (std::filesystem::is_regular_file(exe_cand, ec) && !ec) {
-                return exe_cand;
+            for (const std::string_view suffix : {".exe", ".cmd", ".bat"}) {
+                const std::filesystem::path win_cand =
+                    dir / (std::string(executable_name) + std::string(suffix));
+                if (std::filesystem::is_regular_file(win_cand, ec) && !ec) {
+                    return win_cand;
+                }
+                ec.clear();
             }
 #endif
         }
@@ -123,6 +127,15 @@ std::string detect_lsp_language_id(const std::filesystem::path &path) {
     }
     if (ext == ".css" || ext == ".scss" || ext == ".less") {
         return "css";
+    }
+    if (ext == ".qml") {
+        return "qml";
+    }
+    if (ext == ".kt" || ext == ".kts") {
+        return "kotlin";
+    }
+    if (ext == ".java") {
+        return "java";
     }
     return "";
 }
@@ -189,6 +202,24 @@ std::optional<LanguageServerSpec> resolve_server_spec_for_language(
         if (const auto exe = find_executable_on_path("vscode-css-language-server");
             exe.has_value()) {
             return LanguageServerSpec{"css-ls", exe->string(), {"--stdio"}};
+        }
+        return std::nullopt;
+    }
+    if (lsp_language_id == "qml") {
+        if (const auto exe = find_executable_on_path("qmlls"); exe.has_value()) {
+            return LanguageServerSpec{"qmlls", exe->string(), {}};
+        }
+        return std::nullopt;
+    }
+    if (lsp_language_id == "kotlin") {
+        if (const auto exe = find_executable_on_path("kotlin-language-server"); exe.has_value()) {
+            return LanguageServerSpec{"kotlin-ls", exe->string(), {}};
+        }
+        return std::nullopt;
+    }
+    if (lsp_language_id == "java") {
+        if (const auto exe = find_executable_on_path("jdtls"); exe.has_value()) {
+            return LanguageServerSpec{"jdtls", exe->string(), {}};
         }
         return std::nullopt;
     }

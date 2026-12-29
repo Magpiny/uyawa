@@ -290,8 +290,15 @@ std::string resolve_pl_icon_name(const std::filesystem::path &path) {
     if (fname == ".vimrc" || fname == "_vimrc" || fname == "init.vim" || ext == ".vim") {
         return "vim";
     }
-    if (fname == "androidmanifest.xml" || fname == "build.gradle" || fname == "build.gradle.kts" ||
-        ext == ".apk" || ext == ".aab") {
+    if (fname == "build.gradle" || fname == "build.gradle.kts" || fname == "settings.gradle" ||
+        fname == "settings.gradle.kts" || fname == "gradlew" || fname == "gradlew.bat" ||
+        fname == "gradle.properties" || ext == ".gradle") {
+        return "gradle";
+    }
+    if (ext == ".svg") {
+        return "svg";
+    }
+    if (fname == "androidmanifest.xml" || ext == ".apk" || ext == ".aab") {
         return "android";
     }
     if (fname == "deno.json" || fname == "deno.jsonc" || fname == "deno.lock") {

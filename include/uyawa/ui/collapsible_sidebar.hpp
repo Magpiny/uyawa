@@ -148,6 +148,7 @@ class CollapsibleSidebar final : public wxPanel {
     bool m_hover_scrollbar{false};
     bool m_dragging_scrollbar{false};
     int m_scrollbar_grab_offset{0};
+    wxStockCursor m_cursor_kind{wxCURSOR_ARROW};
     float m_ui_scale{1.0F};
     int m_base_font_pt{10};
     std::string m_font_family;

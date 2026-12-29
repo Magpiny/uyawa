@@ -270,8 +270,9 @@ std::uint64_t CollapsibleSidebar::ComputeWorkspaceSignature() const {
     const auto mix_dir = [&](const fs::path &dir) {
         std::error_code ec;
         std::vector<std::string> names;
+        constexpr std::size_t kMaxPollEntries = 400U;
         for (const auto &entry : fs::directory_iterator(dir, ec)) {
-            if (ec) {
+            if (ec || names.size() >= kMaxPollEntries) {
                 break;
             }
             const auto name = entry.path().filename().string();
@@ -510,7 +511,11 @@ void CollapsibleSidebar::OnMouseMove(wxMouseEvent &evt) {
     }
 
     const bool interactive = (over_sb || new_hover >= 0 || new_hdr >= 0);
-    SetCursor(wxCursor(interactive ? wxCURSOR_HAND : wxCURSOR_ARROW));
+    const wxStockCursor desired_cursor = interactive ? wxCURSOR_HAND : wxCURSOR_ARROW;
+    if (desired_cursor != m_cursor_kind) {
+        m_cursor_kind = desired_cursor;
+        SetCursor(wxCursor(desired_cursor));
+    }
 
     if (new_hover != m_hover_index || new_hdr != m_hover_header_btn ||
         over_sb != m_hover_scrollbar) {
@@ -544,7 +549,10 @@ void CollapsibleSidebar::OnMouseLeave(wxMouseEvent & /*evt*/) {
         m_hover_header_btn = -1;
         if (!m_dragging_scrollbar) {
             m_hover_scrollbar = false;
-            SetCursor(wxCursor(wxCURSOR_ARROW));
+            if (m_cursor_kind != wxCURSOR_ARROW) {
+                m_cursor_kind = wxCURSOR_ARROW;
+                SetCursor(wxCursor(wxCURSOR_ARROW));
+            }
         }
         Refresh(false);
     }
@@ -670,13 +678,21 @@ void CollapsibleSidebar::ShowFolderContextMenu(const fs::path &folder_path, bool
     menu.AppendSeparator();
     menu.Append(ID_CTX_REFRESH, "Re&fresh Explorer");
 
+    const auto is_safe_entry_name = [](const std::string &n) -> bool {
+        if (n.empty() || n == "." || n == "..") {
+            return false;
+        }
+        return n.find('/') == std::string::npos && n.find('\\') == std::string::npos &&
+               n.find('\0') == std::string::npos;
+    };
+
     const int chosen = GetPopupMenuSelectionFromUser(menu);
     std::error_code ec;
     switch (chosen) {
         case ID_CTX_NEW_FILE: {
             if (const auto name = show_mdl_prompt_dialog(this, *m_registry, "New File",
                                                          "File name:", "", "Create");
-                name && !name->empty()) {
+                name && is_safe_entry_name(*name)) {
                 const fs::path dest = folder_path / fs::path(*name);
                 if (!fs::exists(dest, ec)) {
                     std::ofstream ofs(dest);
@@ -693,7 +709,7 @@ void CollapsibleSidebar::ShowFolderContextMenu(const fs::path &folder_path, bool
         case ID_CTX_NEW_FOLDER: {
             if (const auto name = show_mdl_prompt_dialog(this, *m_registry, "New Folder",
                                                          "Folder name:", "", "Create");
-                name && !name->empty()) {
+                name && is_safe_entry_name(*name)) {
                 fs::create_directories(folder_path / fs::path(*name), ec);
                 m_expanded_dirs.insert(folder_path);
                 RefreshTree();
@@ -704,7 +720,7 @@ void CollapsibleSidebar::ShowFolderContextMenu(const fs::path &folder_path, bool
             const std::string cur = folder_path.filename().string();
             if (const auto next = show_mdl_prompt_dialog(this, *m_registry, "Rename Folder",
                                                          "New folder name:", cur, "Rename");
-                next && !next->empty() && *next != cur) {
+                next && is_safe_entry_name(*next) && *next != cur) {
                 const fs::path dest = folder_path.parent_path() / fs::path(*next);
                 fs::rename(folder_path, dest, ec);
                 if (!ec) {
