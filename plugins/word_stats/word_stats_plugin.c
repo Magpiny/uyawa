@@ -83,7 +83,7 @@ UYAWA_PLUGIN_EXPORT int uyawa_plugin_init(const UyawaHostApi *host,
         UYAWA_CAP_READ_BUFFER | UYAWA_CAP_REGISTER_COMMAND | UYAWA_CAP_STATUS_WIDGET;
     out_desc->plugin_id = "dev.magpiny.uyawa.word_stats";
     out_desc->display_name = "Word & Reading-Time Stats";
-    out_desc->semver = "1.0.0";
+    out_desc->semver = "1.0.5";
 
     if (host->register_command != NULL) {
         (void)host->register_command("word_stats.report", NULL, on_word_stats_report);

@@ -30,6 +30,7 @@ struct OpenTarget {
 
 struct CliOptions {
     bool m_force_software{false};
+    bool m_safe_mode{false};
     bool m_new_window{false};
     bool m_wait{false};
     bool m_show_version{false};

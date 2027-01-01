@@ -10,7 +10,7 @@
 cmake_minimum_required(VERSION 4.2)
 
 project(uyawa
-    VERSION     1.0.3
+    VERSION     1.0.5
     DESCRIPTION "Uyawa — High-speed, low-memory C++23 GPU/CPU code editor"
     LANGUAGES   C CXX
 )
@@ -257,6 +257,7 @@ if(UYAWA_BUILD_GUI)
         src/ui/mdl_aui_dock_art.cpp
         src/ui/mdl_aui_tab_art.cpp
         src/ui/mdl_dialogs.cpp
+        src/ui/language_servers_dialog.cpp
         src/ui/settings_dialog.cpp
         src/ui/split_diff_canvas.cpp
         src/ui/status_bar.cpp

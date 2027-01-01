@@ -24,7 +24,7 @@ cp packaging/linux/dev.magpiny.uyawa.png "${APPDIR}/dev.magpiny.uyawa.png"
 ln -sf dev.magpiny.uyawa.png "${APPDIR}/.DirIcon"
 
 if command -v appimagetool >/dev/null 2>&1; then
-    ARCH=x86_64 appimagetool --no-appstream "${APPDIR}" "${OUT_FILE}"
+    ARCH=x86_64 appimagetool --comp xz --no-appstream "${APPDIR}" "${OUT_FILE}"
 else
     echo "appimagetool not found on PATH; AppDir staged at ${APPDIR}" >&2
     exit 1

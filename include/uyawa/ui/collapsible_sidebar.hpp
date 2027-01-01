@@ -123,6 +123,8 @@ class CollapsibleSidebar final : public wxPanel {
     void OnLeftDown(wxMouseEvent &evt);
     void OnLeftUp(wxMouseEvent &evt);
     void OnRightDown(wxMouseEvent &evt);
+    void OnKeyDown(wxKeyEvent &evt);
+    void EnsureRowVisible(int index);
 
     void ShowFolderContextMenu(const std::filesystem::path &folder_path, bool is_root);
     void ShowFileContextMenu(const std::filesystem::path &file_path);
@@ -144,6 +146,7 @@ class CollapsibleSidebar final : public wxPanel {
     std::vector<RailItem> m_rail_items;
     int m_scroll_y{0};
     int m_hover_index{-1};
+    int m_selected_index{-1};
     int m_hover_header_btn{-1};
     bool m_hover_scrollbar{false};
     bool m_dragging_scrollbar{false};

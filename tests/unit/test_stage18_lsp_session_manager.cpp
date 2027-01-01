@@ -82,3 +82,47 @@ TEST_CASE("LspSessionManager drives live clangd diagnostics when clangd is insta
     mgr.ShutdownAll();
     std::filesystem::remove_all(root, ec);
 }
+
+TEST_CASE("LspSessionManager smart discovery, custom path, and disabled state",
+          "[stage18][lsp][discovery]") {
+    const auto root = std::filesystem::temp_directory_path() / "uyawa_lsp_smart_discovery_test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const auto local_bin = root / "node_modules" / ".bin";
+    std::filesystem::create_directories(local_bin, ec);
+    const auto fake_ts = local_bin / "typescript-language-server";
+    {
+        std::ofstream out(fake_ts);
+        out << "#!/bin/sh\n";
+    }
+
+    const auto discovered =
+        uyawa::lsp::discover_executable_smart("typescript-language-server", root);
+    REQUIRE(discovered.has_value());
+    CHECK(*discovered == fake_ts);
+
+    uyawa::lsp::LspSessionManager mgr;
+    mgr.SetWorkspaceRoot(root);
+    CHECK(mgr.ServerKeyForDisplayLanguage("C++") == "clangd");
+    CHECK(mgr.ServerKeyForDisplayLanguage("JavaScript") == "tsserver");
+    CHECK(mgr.ServerKeyForDisplayLanguage("Rust") == "rust-analyzer");
+
+    // Disabled server suppresses missing-LSP warning and reports DISABLED state.
+    mgr.SetServerDisabled("jdtls", true);
+    CHECK_FALSE(mgr.MissingServerForFile(root / "Main.java").has_value());
+    const auto statuses = mgr.InspectLanguageServers();
+    bool saw_disabled_jdtls = false;
+    for (const auto &s : statuses) {
+        if (s.m_server_key == "jdtls") {
+            saw_disabled_jdtls = (s.m_state == uyawa::lsp::ServerState::DISABLED);
+        }
+    }
+    CHECK(saw_disabled_jdtls);
+
+    // Custom path override takes priority in discovery.
+    mgr.SetServerDisabled("jdtls", false);
+    mgr.SetCustomServerPath("jdtls", fake_ts.string());
+    CHECK_FALSE(mgr.MissingServerForFile(root / "Main.java").has_value());
+
+    std::filesystem::remove_all(root, ec);
+}

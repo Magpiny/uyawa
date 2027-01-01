@@ -362,34 +362,37 @@ SystemFontEntry find_default_coding_font() {
 }
 
 std::vector<std::filesystem::path> discover_symbol_fallback_fonts() {
-    const std::array<const char *, 10> candidates{{
-        "/usr/share/fonts/TTF/SymbolsNerdFontMono-Regular.ttf",
-        "/usr/share/fonts/TTF/SymbolsNerdFont-Regular.ttf",
-        "/usr/share/fonts/TTF/MesloLGSNerdFontMono-Regular.ttf",
-        "/usr/share/fonts/TTF/FantasqueSansMNerdFontMono-Regular.ttf",
-        "/usr/share/fonts/awesome-terminal-fonts/fontawesome-regular.ttf",
-        "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
-        "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf",
-        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-        "/usr/share/fonts/noto/NotoColorEmoji.ttf",
-        "C:/Windows/Fonts/seguiemj.ttf",
-    }};
-    std::vector<fs::path> found;
-    std::error_code ec;
-    if (const auto bundled = locate_bundled_fonts_dir(); !bundled.empty()) {
-        const auto meslo = bundled / "MesloLGSNerdFontMono-Regular.ttf";
-        if (fs::is_regular_file(meslo, ec) && !ec) {
-            found.push_back(meslo);
+    static const std::vector<std::filesystem::path> cached = []() {
+        const std::array<const char *, 10> candidates{{
+            "/usr/share/fonts/TTF/SymbolsNerdFontMono-Regular.ttf",
+            "/usr/share/fonts/TTF/SymbolsNerdFont-Regular.ttf",
+            "/usr/share/fonts/TTF/MesloLGSNerdFontMono-Regular.ttf",
+            "/usr/share/fonts/TTF/FantasqueSansMNerdFontMono-Regular.ttf",
+            "/usr/share/fonts/awesome-terminal-fonts/fontawesome-regular.ttf",
+            "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf",
+            "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+            "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+            "C:/Windows/Fonts/seguiemj.ttf",
+        }};
+        std::vector<fs::path> found;
+        std::error_code ec;
+        if (const auto bundled = locate_bundled_fonts_dir(); !bundled.empty()) {
+            const auto meslo = bundled / "MesloLGSNerdFontMono-Regular.ttf";
+            if (fs::is_regular_file(meslo, ec) && !ec) {
+                found.push_back(meslo);
+            }
+            ec.clear();
         }
-        ec.clear();
-    }
-    for (const char *path : candidates) {
-        if (fs::is_regular_file(path, ec) && !ec) {
-            found.emplace_back(path);
+        for (const char *path : candidates) {
+            if (fs::is_regular_file(path, ec) && !ec) {
+                found.emplace_back(path);
+            }
+            ec.clear();
         }
-        ec.clear();
-    }
-    return found;
+        return found;
+    }();
+    return cached;
 }
 
 void show_font_picker_dialog(wxWindow *parent, const uyawa::theme::ThemeRegistry &registry,

@@ -17,6 +17,7 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "uyawa/core/autosave.hpp"
@@ -38,6 +39,9 @@ struct EditorSettings {
     std::uint32_t m_autosave_delay_ms{1000};
     uyawa::render::RendererPreference m_renderer_pref{uyawa::render::RendererPreference::AUTO};
     std::string m_language{"en"};
+    std::unordered_map<std::string, std::string> m_lsp_custom_paths;
+    std::vector<std::string> m_lsp_disabled_servers;
+    std::vector<std::string> m_disabled_plugins;
 };
 
 using SettingsChangedCallback = std::function<void(const EditorSettings &)>;

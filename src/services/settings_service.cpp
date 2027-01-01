@@ -134,6 +134,35 @@ void SettingsService::ApplyJsonOverlay(std::string_view json_text, EditorSetting
             target.m_language = std::string(v->AsString());
         }
     }
+    if (const auto *v = parsed->Find("lsp_custom_paths"); v != nullptr && v->IsObject()) {
+        if (const auto *obj = v->AsObject(); obj != nullptr) {
+            for (const auto &[k, val] : *obj) {
+                if (val.IsString() && !val.AsString().empty()) {
+                    target.m_lsp_custom_paths[k] = std::string(val.AsString());
+                }
+            }
+        }
+    }
+    if (const auto *v = parsed->Find("lsp_disabled_servers"); v != nullptr && v->IsArray()) {
+        if (const auto *arr = v->AsArray(); arr != nullptr) {
+            target.m_lsp_disabled_servers.clear();
+            for (const auto &el : *arr) {
+                if (el.IsString() && !el.AsString().empty()) {
+                    target.m_lsp_disabled_servers.emplace_back(el.AsString());
+                }
+            }
+        }
+    }
+    if (const auto *v = parsed->Find("disabled_plugins"); v != nullptr && v->IsArray()) {
+        if (const auto *arr = v->AsArray(); arr != nullptr) {
+            target.m_disabled_plugins.clear();
+            for (const auto &el : *arr) {
+                if (el.IsString() && !el.AsString().empty()) {
+                    target.m_disabled_plugins.emplace_back(el.AsString());
+                }
+            }
+        }
+    }
 }
 
 auto SettingsService::LoadLayered(const std::filesystem::path &global_settings_file,
@@ -178,6 +207,33 @@ auto SettingsService::SaveToFile(const std::filesystem::path &target_file) const
                 uyawa::lsp::JsonValue(static_cast<std::int64_t>(m_current.m_autosave_delay_ms)));
     obj.emplace("renderer", uyawa::lsp::JsonValue(renderer_pref_to_str(m_current.m_renderer_pref)));
     obj.emplace("language", uyawa::lsp::JsonValue(m_current.m_language));
+    if (!m_current.m_lsp_custom_paths.empty()) {
+        uyawa::lsp::JsonObject custom_obj;
+        for (const auto &[k, v] : m_current.m_lsp_custom_paths) {
+            if (!v.empty()) {
+                custom_obj.emplace(k, uyawa::lsp::JsonValue(v));
+            }
+        }
+        obj.emplace("lsp_custom_paths", uyawa::lsp::JsonValue(std::move(custom_obj)));
+    }
+    if (!m_current.m_lsp_disabled_servers.empty()) {
+        uyawa::lsp::JsonArray dis_arr;
+        for (const auto &k : m_current.m_lsp_disabled_servers) {
+            if (!k.empty()) {
+                dis_arr.emplace_back(k);
+            }
+        }
+        obj.emplace("lsp_disabled_servers", uyawa::lsp::JsonValue(std::move(dis_arr)));
+    }
+    if (!m_current.m_disabled_plugins.empty()) {
+        uyawa::lsp::JsonArray dis_p;
+        for (const auto &k : m_current.m_disabled_plugins) {
+            if (!k.empty()) {
+                dis_p.emplace_back(k);
+            }
+        }
+        obj.emplace("disabled_plugins", uyawa::lsp::JsonValue(std::move(dis_p)));
+    }
 
     const std::string json =
         uyawa::lsp::serialize_json(uyawa::lsp::JsonValue(std::move(obj))) + "\n";

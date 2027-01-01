@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 #include "uyawa/ui/icon_library.hpp"
 #include "uyawa/ui/wx_color_bridge.hpp"
@@ -34,8 +35,20 @@ BreadcrumbsBar::BreadcrumbsBar(wxWindow *parent, const uyawa::theme::ThemeRegist
 
     Bind(wxEVT_PAINT, &BreadcrumbsBar::OnPaint, this);
     Bind(wxEVT_LEFT_UP, &BreadcrumbsBar::OnLeftUp, this);
+    Bind(wxEVT_ENTER_WINDOW, [this](wxMouseEvent &evt) {
+        m_hovered = true;
+        Refresh(false);
+        evt.Skip();
+    });
+    Bind(wxEVT_LEAVE_WINDOW, [this](wxMouseEvent &evt) {
+        m_hovered = false;
+        Refresh(false);
+        evt.Skip();
+    });
     m_toast_timer.Bind(wxEVT_TIMER, [this](wxTimerEvent &) {
         m_toast_message.clear();
+        m_on_toast_click = {};
+        m_toast_rect = wxRect();
         Refresh(false);
     });
 }
@@ -71,21 +84,44 @@ void BreadcrumbsBar::SetActivePath(const std::filesystem::path &workspace_root,
             rel = file_path;
         }
         m_display_rel_path = rel.generic_string();
-        for (const auto &part : rel) {
+
+        // Display the full path (shortening $HOME / %USERPROFILE% to `~`) so even root-level
+        // workspace files show real directory context instead of duplicating the tab title.
+        std::filesystem::path display_path = file_path;
+#ifdef _WIN32
+        const char *home_env = std::getenv("USERPROFILE");
+#else
+        const char *home_env = std::getenv("HOME");
+#endif
+        if (home_env != nullptr && home_env[0] != '\0') {
+            std::error_code home_ec;
+            const std::filesystem::path home_dir(home_env);
+            const auto from_home = std::filesystem::relative(file_path, home_dir, home_ec);
+            if (!home_ec && !from_home.empty() && !from_home.generic_string().starts_with("..")) {
+                m_segments.emplace_back("~");
+                display_path = from_home;
+            }
+        }
+        for (const auto &part : display_path) {
             const std::string s = part.string();
             if (!s.empty() && s != "/" && s != "\\") {
                 m_segments.push_back(s);
             }
         }
+        SetToolTip(wxString::FromUTF8(file_path.string() +
+                                      "\nClick to copy full path · Shift+Click for relative path"));
     } else if (!fallback_label.empty()) {
         m_display_rel_path = fallback_label;
         m_segments.push_back(std::move(fallback_label));
+        SetToolTip("Click to copy path");
     }
     Refresh(false);
 }
 
-void BreadcrumbsBar::ShowToast(std::string message, int duration_ms) {
+void BreadcrumbsBar::ShowToast(std::string message, int duration_ms,
+                               std::function<void()> on_click) {
     m_toast_message = std::move(message);
+    m_on_toast_click = std::move(on_click);
     m_toast_timer.Stop();
     if (!m_toast_message.empty() && duration_ms > 0) {
         m_toast_timer.StartOnce(duration_ms);
@@ -93,9 +129,28 @@ void BreadcrumbsBar::ShowToast(std::string message, int duration_ms) {
     Refresh(false);
 }
 
-void BreadcrumbsBar::OnLeftUp(wxMouseEvent & /*evt*/) {
-    if (!m_display_rel_path.empty() && m_on_copy_path) {
+void BreadcrumbsBar::OnLeftUp(wxMouseEvent &evt) {
+    if (!m_toast_message.empty() && m_on_toast_click && m_toast_rect.Contains(evt.GetPosition())) {
+        auto cb = std::move(m_on_toast_click);
+        m_toast_message.clear();
+        m_toast_rect = wxRect();
+        m_toast_timer.Stop();
+        Refresh(false);
+        cb();
+        return;
+    }
+    if (!m_on_copy_path) {
+        return;
+    }
+    if (evt.ShiftDown() && !m_display_rel_path.empty()) {
         m_on_copy_path(m_display_rel_path);
+        ShowToast("Copied relative path", 1800);
+    } else if (!m_file_path.empty()) {
+        m_on_copy_path(m_file_path.string());
+        ShowToast("Copied full path", 1800);
+    } else if (!m_display_rel_path.empty()) {
+        m_on_copy_path(m_display_rel_path);
+        ShowToast("Copied path", 1800);
     }
 }
 
@@ -162,7 +217,8 @@ void BreadcrumbsBar::OnPaint(wxPaintEvent & /*evt*/) {
         }
     }
 
-    // Right-aligned subtle toast notification pill (Wayland-safe, zero popup jitter).
+    // Right-aligned subtle toast notification pill (or subtle "Copy path" hint on hover).
+    m_toast_rect = wxRect();
     if (!m_toast_message.empty()) {
         dc.SetFont(toast_font);
         const wxString tw = wxString::FromUTF8(m_toast_message);
@@ -172,11 +228,21 @@ void BreadcrumbsBar::OnPaint(wxPaintEvent & /*evt*/) {
         const int px = sz.GetWidth() - pw - FromDIP(10);
         const int py = (sz.GetHeight() - ph) / 2;
         if (px > x + FromDIP(8)) {
+            m_toast_rect = wxRect(px, py, pw, ph);
             dc.SetPen(*wxTRANSPARENT_PEN);
             dc.SetBrush(wxBrush(to_wx_colour(ui.m_accent)));
             dc.DrawRoundedRectangle(px, py, pw, ph, static_cast<double>(ph) * 0.5);
             dc.SetTextForeground(to_wx_colour(ui.m_on_accent));
             dc.DrawText(tw, px + FromDIP(8), py + ((ph - text_ext.GetHeight()) / 2));
+        }
+    } else if (m_hovered && !m_file_path.empty()) {
+        dc.SetFont(norm_font);
+        const wxString hint = "Copy path";
+        const wxSize hext = dc.GetTextExtent(hint);
+        const int hx = sz.GetWidth() - hext.GetWidth() - FromDIP(12);
+        if (hx > x + FromDIP(12)) {
+            dc.SetTextForeground(to_wx_colour(ui.m_accent));
+            dc.DrawText(hint, hx, (sz.GetHeight() - hext.GetHeight()) / 2);
         }
     }
 }

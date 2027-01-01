@@ -68,7 +68,7 @@ class MdlDialogButton final : public wxPanel {
                 border = bg;
             } else if (m_tone == PillTone::DESTRUCTIVE) {
                 bg = theme.m_status.m_error;
-                fg = 0xF8FAFCU;
+                fg = (theme.m_polarity == uyawa::theme::Polarity::DARK) ? 0x260E0CU : 0xF8FAFCU;
                 border = bg;
             } else if (m_hover) {
                 bg = ui.m_surface_elev;

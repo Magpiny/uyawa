@@ -15,6 +15,8 @@
 #include <wx/dc.h>
 #include <wx/window.h>
 
+#include <algorithm>
+
 #include "uyawa/ui/wx_color_bridge.hpp"
 
 namespace uyawa::ui {
@@ -28,7 +30,7 @@ wxAuiTabArt *MdlAuiTabArt::Clone() {
 void MdlAuiTabArt::DrawBackground(wxDC &dc, wxWindow * /*wnd*/, const wxRect &rect) {
     const auto &ui = m_registry->Active().m_ui;
     dc.SetPen(*wxTRANSPARENT_PEN);
-    dc.SetBrush(wxBrush(to_wx_colour(ui.m_sunken)));
+    dc.SetBrush(wxBrush(to_wx_colour(ui.m_surface)));
     dc.DrawRectangle(rect);
 
     dc.SetPen(wxPen(to_wx_colour(ui.m_border), 1));
@@ -60,7 +62,7 @@ void MdlAuiTabArt::DrawTab(wxDC &dc, wxWindow *wnd, const wxAuiNotebookPage &pag
     const wxPoint mouse_pos = wnd->ScreenToClient(wxGetMousePosition());
     const bool tab_hovered = tab_rect.Contains(mouse_pos);
 
-    const auto bg = page.active ? ui.m_canvas : (tab_hovered ? ui.m_surface_elev : ui.m_sunken);
+    const auto bg = page.active ? ui.m_canvas : (tab_hovered ? ui.m_surface_elev : ui.m_surface);
     const auto fg = (page.active || tab_hovered) ? ui.m_text_primary : ui.m_text_muted;
 
     // Flush Zed/VS Code tab geometry: active tab merges seamlessly into canvas below.
@@ -134,6 +136,74 @@ void MdlAuiTabArt::DrawTab(wxDC &dc, wxWindow *wnd, const wxAuiNotebookPage &pag
     }
     if (x_extent != nullptr) {
         *x_extent = tab_w;
+    }
+}
+
+void MdlAuiTabArt::DrawButton(wxDC &dc, wxWindow *wnd, const wxRect &in_rect, int bitmap_id,
+                              int button_state, int orientation, wxRect *out_rect) {
+    if (button_state == wxAUI_BUTTON_STATE_HIDDEN) {
+        if (out_rect != nullptr) {
+            *out_rect = wxRect();
+        }
+        return;
+    }
+
+    const auto &ui = m_registry->Active().m_ui;
+    const int btn_w = wnd->FromDIP(28);
+    const int btn_h = in_rect.GetHeight();
+    const int bx =
+        (orientation == wxRIGHT) ? (in_rect.GetX() + in_rect.GetWidth() - btn_w) : in_rect.GetX();
+    const wxRect rect(bx, in_rect.GetY(), btn_w, btn_h);
+
+    const bool disabled = (button_state == wxAUI_BUTTON_STATE_DISABLED);
+    const bool hovered =
+        (button_state == wxAUI_BUTTON_STATE_HOVER || button_state == wxAUI_BUTTON_STATE_PRESSED);
+
+    // Fill behind button so overflowing tabs never bleed through.
+    dc.SetPen(*wxTRANSPARENT_PEN);
+    dc.SetBrush(wxBrush(to_wx_colour(ui.m_surface)));
+    dc.DrawRectangle(rect);
+
+    dc.SetPen(wxPen(to_wx_colour(ui.m_border), 1));
+    dc.DrawLine(rect.GetLeft(), rect.GetBottom(), rect.GetRight(), rect.GetBottom());
+
+    const int pad = wnd->FromDIP(3);
+    const wxRect pill(rect.GetLeft() + pad, rect.GetTop() + pad, rect.GetWidth() - (pad * 2),
+                      std::max(1, rect.GetHeight() - (pad * 2) - 1));
+
+    if (hovered && !disabled) {
+        dc.SetPen(*wxTRANSPARENT_PEN);
+        dc.SetBrush(wxBrush(to_wx_colour(ui.m_surface_elev)));
+        dc.DrawRoundedRectangle(pill, static_cast<double>(wnd->FromDIP(uyawa::theme::radius::XS)));
+    }
+
+    const std::uint32_t fg_rgb =
+        disabled ? ui.m_border_strong : (hovered ? ui.m_accent : ui.m_text_primary);
+    const int cx = rect.GetLeft() + (rect.GetWidth() / 2);
+    const int cy = rect.GetTop() + (rect.GetHeight() / 2);
+    const int arm = wnd->FromDIP(4);
+
+    wxPen pen(to_wx_colour(fg_rgb), 2);
+    pen.SetCap(wxCAP_ROUND);
+    pen.SetJoin(wxJOIN_ROUND);
+    dc.SetPen(pen);
+    if (bitmap_id == wxAUI_BUTTON_LEFT) {
+        dc.DrawLine(cx + (arm / 2), cy - arm, cx - (arm / 2) - 1, cy);
+        dc.DrawLine(cx - (arm / 2) - 1, cy, cx + (arm / 2), cy + arm);
+    } else if (bitmap_id == wxAUI_BUTTON_RIGHT) {
+        dc.DrawLine(cx - (arm / 2), cy - arm, cx + (arm / 2) + 1, cy);
+        dc.DrawLine(cx + (arm / 2) + 1, cy, cx - (arm / 2), cy + arm);
+    } else if (bitmap_id == wxAUI_BUTTON_WINDOWLIST) {
+        dc.DrawLine(cx - arm, cy - (arm / 2), cx, cy + (arm / 2) + 1);
+        dc.DrawLine(cx, cy + (arm / 2) + 1, cx + arm, cy - (arm / 2));
+    } else if (bitmap_id == wxAUI_BUTTON_CLOSE) {
+        const int half = std::max(2, arm - 1);
+        dc.DrawLine(cx - half, cy - half, cx + half, cy + half);
+        dc.DrawLine(cx + half, cy - half, cx - half, cy + half);
+    }
+
+    if (out_rect != nullptr) {
+        *out_rect = rect;
     }
 }
 

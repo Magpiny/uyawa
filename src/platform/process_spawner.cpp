@@ -34,6 +34,8 @@ struct ChildProcess::Impl {
     HANDLE m_process{nullptr};
     HANDLE m_stdin_write{nullptr};
     HANDLE m_stdout_read{nullptr};
+    HANDLE m_stderr_read{nullptr};
+    std::uint64_t m_pid{0U};
 
     ~Impl() { Terminate(); }
 
@@ -50,6 +52,10 @@ struct ChildProcess::Impl {
             CloseHandle(m_stdout_read);
             m_stdout_read = nullptr;
         }
+        if (m_stderr_read != nullptr) {
+            CloseHandle(m_stderr_read);
+            m_stderr_read = nullptr;
+        }
         if (m_process != nullptr) {
             if (WaitForSingleObject(m_process, 50) == WAIT_TIMEOUT) {
                 TerminateProcess(m_process, 1U);
@@ -58,6 +64,7 @@ struct ChildProcess::Impl {
             CloseHandle(m_process);
             m_process = nullptr;
         }
+        m_pid = 0U;
     }
 };
 
@@ -81,7 +88,9 @@ auto ChildProcess::Spawn(const ProcessConfig &config) -> std::expected<ChildProc
 
     HANDLE stdin_r = nullptr, stdin_w = nullptr;
     HANDLE stdout_r = nullptr, stdout_w = nullptr;
-    if (!CreatePipe(&stdin_r, &stdin_w, &sa, 0) || !CreatePipe(&stdout_r, &stdout_w, &sa, 0)) {
+    HANDLE stderr_r = nullptr, stderr_w = nullptr;
+    if (!CreatePipe(&stdin_r, &stdin_w, &sa, 0) || !CreatePipe(&stdout_r, &stdout_w, &sa, 0) ||
+        (config.m_capture_stderr && !CreatePipe(&stderr_r, &stderr_w, &sa, 0))) {
         if (stdin_r)
             CloseHandle(stdin_r);
         if (stdin_w)
@@ -90,11 +99,18 @@ auto ChildProcess::Spawn(const ProcessConfig &config) -> std::expected<ChildProc
             CloseHandle(stdout_r);
         if (stdout_w)
             CloseHandle(stdout_w);
+        if (stderr_r)
+            CloseHandle(stderr_r);
+        if (stderr_w)
+            CloseHandle(stderr_w);
         return std::unexpected(ProcessError::PIPE_FAILED);
     }
 
     SetHandleInformation(stdin_w, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(stdout_r, HANDLE_FLAG_INHERIT, 0);
+    if (stderr_r != nullptr) {
+        SetHandleInformation(stderr_r, HANDLE_FLAG_INHERIT, 0);
+    }
 
     std::string cmdline = "\"" + config.m_executable + "\"";
     for (const auto &arg : config.m_args) {
@@ -102,12 +118,24 @@ auto ChildProcess::Spawn(const ProcessConfig &config) -> std::expected<ChildProc
     }
     std::wstring wcmd = utf8_to_wide(cmdline);
 
+    HANDLE nul_stderr = INVALID_HANDLE_VALUE;
+    if (!config.m_capture_stderr && config.m_suppress_stderr) {
+        nul_stderr = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdInput = stdin_r;
     si.hStdOutput = stdout_w;
-    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    if (stderr_w != nullptr) {
+        si.hStdError = stderr_w;
+    } else if (nul_stderr != INVALID_HANDLE_VALUE) {
+        si.hStdError = nul_stderr;
+    } else {
+        si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    }
 
     PROCESS_INFORMATION pi{};
     const wchar_t *cwd_ptr = config.m_working_dir.empty() ? nullptr : config.m_working_dir.c_str();
@@ -116,10 +144,19 @@ auto ChildProcess::Spawn(const ProcessConfig &config) -> std::expected<ChildProc
 
     CloseHandle(stdin_r);
     CloseHandle(stdout_w);
+    if (stderr_w != nullptr) {
+        CloseHandle(stderr_w);
+    }
+    if (nul_stderr != INVALID_HANDLE_VALUE) {
+        CloseHandle(nul_stderr);
+    }
 
     if (!ok) {
         CloseHandle(stdin_w);
         CloseHandle(stdout_r);
+        if (stderr_r != nullptr) {
+            CloseHandle(stderr_r);
+        }
         return std::unexpected(ProcessError::SPAWN_FAILED);
     }
     CloseHandle(pi.hThread);
@@ -128,6 +165,8 @@ auto ChildProcess::Spawn(const ProcessConfig &config) -> std::expected<ChildProc
     proc.m_impl->m_process = pi.hProcess;
     proc.m_impl->m_stdin_write = stdin_w;
     proc.m_impl->m_stdout_read = stdout_r;
+    proc.m_impl->m_stderr_read = stderr_r;
+    proc.m_impl->m_pid = static_cast<std::uint64_t>(pi.dwProcessId);
     return proc;
 }
 
@@ -166,6 +205,25 @@ auto ChildProcess::ReadStdout(std::span<char> buffer) -> std::expected<std::size
     return static_cast<std::size_t>(got);
 }
 
+auto ChildProcess::ReadStderr(std::span<char> buffer) -> std::expected<std::size_t, ProcessError> {
+    if (m_impl->m_stderr_read == nullptr) {
+        return std::unexpected(ProcessError::READ_EOF);
+    }
+    DWORD got = 0;
+    if (!ReadFile(m_impl->m_stderr_read, buffer.data(), static_cast<DWORD>(buffer.size()), &got,
+                  nullptr)) {
+        const DWORD err = GetLastError();
+        if (err == ERROR_BROKEN_PIPE) {
+            return std::unexpected(ProcessError::READ_EOF);
+        }
+        return std::unexpected(ProcessError::READ_FAILED);
+    }
+    if (got == 0) {
+        return std::unexpected(ProcessError::READ_EOF);
+    }
+    return static_cast<std::size_t>(got);
+}
+
 bool ChildProcess::IsRunning() const noexcept {
     if (m_impl == nullptr || m_impl->m_process == nullptr) {
         return false;
@@ -173,11 +231,16 @@ bool ChildProcess::IsRunning() const noexcept {
     return WaitForSingleObject(m_impl->m_process, 0) == WAIT_TIMEOUT;
 }
 
+std::uint64_t ChildProcess::ProcessId() const noexcept {
+    return (m_impl != nullptr) ? m_impl->m_pid : 0U;
+}
+
 #else
 struct ChildProcess::Impl {
     pid_t m_pid{-1};
     int m_stdin_fd{-1};
     int m_stdout_fd{-1};
+    int m_stderr_fd{-1};
 
     ~Impl() { Terminate(); }
 
@@ -194,6 +257,10 @@ struct ChildProcess::Impl {
             ::close(m_stdout_fd);
             m_stdout_fd = -1;
         }
+        if (m_stderr_fd >= 0) {
+            ::close(m_stderr_fd);
+            m_stderr_fd = -1;
+        }
         if (m_pid > 0) {
             int status = 0;
             if (::waitpid(m_pid, &status, WNOHANG) == 0) {
@@ -208,7 +275,9 @@ struct ChildProcess::Impl {
 auto ChildProcess::Spawn(const ProcessConfig &config) -> std::expected<ChildProcess, ProcessError> {
     int stdin_pipe[2]{-1, -1};
     int stdout_pipe[2]{-1, -1};
-    if (::pipe(stdin_pipe) != 0 || ::pipe(stdout_pipe) != 0) {
+    int stderr_pipe[2]{-1, -1};
+    if (::pipe(stdin_pipe) != 0 || ::pipe(stdout_pipe) != 0 ||
+        (config.m_capture_stderr && ::pipe(stderr_pipe) != 0)) {
         if (stdin_pipe[0] >= 0)
             ::close(stdin_pipe[0]);
         if (stdin_pipe[1] >= 0)
@@ -217,6 +286,10 @@ auto ChildProcess::Spawn(const ProcessConfig &config) -> std::expected<ChildProc
             ::close(stdout_pipe[0]);
         if (stdout_pipe[1] >= 0)
             ::close(stdout_pipe[1]);
+        if (stderr_pipe[0] >= 0)
+            ::close(stderr_pipe[0]);
+        if (stderr_pipe[1] >= 0)
+            ::close(stderr_pipe[1]);
         return std::unexpected(ProcessError::PIPE_FAILED);
     }
 
@@ -226,17 +299,36 @@ auto ChildProcess::Spawn(const ProcessConfig &config) -> std::expected<ChildProc
         ::close(stdin_pipe[1]);
         ::close(stdout_pipe[0]);
         ::close(stdout_pipe[1]);
+        if (stderr_pipe[0] >= 0)
+            ::close(stderr_pipe[0]);
+        if (stderr_pipe[1] >= 0)
+            ::close(stderr_pipe[1]);
         return std::unexpected(ProcessError::SPAWN_FAILED);
     }
 
     if (pid == 0) {
-        // Child process: wire stdin/stdout and exec.
+        // Child process: wire stdin/stdout/stderr and exec.
         ::dup2(stdin_pipe[0], STDIN_FILENO);
         ::dup2(stdout_pipe[1], STDOUT_FILENO);
+        if (stderr_pipe[1] >= 0) {
+            ::dup2(stderr_pipe[1], STDERR_FILENO);
+        }
         ::close(stdin_pipe[0]);
         ::close(stdin_pipe[1]);
         ::close(stdout_pipe[0]);
         ::close(stdout_pipe[1]);
+        if (stderr_pipe[0] >= 0)
+            ::close(stderr_pipe[0]);
+        if (stderr_pipe[1] >= 0)
+            ::close(stderr_pipe[1]);
+
+        if (!config.m_capture_stderr && config.m_suppress_stderr) {
+            const int devnull = ::open("/dev/null", O_WRONLY);
+            if (devnull >= 0) {
+                ::dup2(devnull, STDERR_FILENO);
+                ::close(devnull);
+            }
+        }
 
         if (!config.m_working_dir.empty()) {
             if (::chdir(config.m_working_dir.c_str()) != 0) {
@@ -259,6 +351,10 @@ auto ChildProcess::Spawn(const ProcessConfig &config) -> std::expected<ChildProc
     // Parent process
     ::close(stdin_pipe[0]);
     ::close(stdout_pipe[1]);
+    if (stderr_pipe[1] >= 0) {
+        ::close(stderr_pipe[1]);
+        ::fcntl(stderr_pipe[0], F_SETFD, FD_CLOEXEC);
+    }
     ::fcntl(stdin_pipe[1], F_SETFD, FD_CLOEXEC);
     ::fcntl(stdout_pipe[0], F_SETFD, FD_CLOEXEC);
 
@@ -266,6 +362,7 @@ auto ChildProcess::Spawn(const ProcessConfig &config) -> std::expected<ChildProc
     proc.m_impl->m_pid = pid;
     proc.m_impl->m_stdin_fd = stdin_pipe[1];
     proc.m_impl->m_stdout_fd = stdout_pipe[0];
+    proc.m_impl->m_stderr_fd = stderr_pipe[0];
     return proc;
 }
 
@@ -307,12 +404,36 @@ auto ChildProcess::ReadStdout(std::span<char> buffer) -> std::expected<std::size
     }
 }
 
+auto ChildProcess::ReadStderr(std::span<char> buffer) -> std::expected<std::size_t, ProcessError> {
+    if (m_impl->m_stderr_fd < 0) {
+        return std::unexpected(ProcessError::READ_EOF);
+    }
+    while (true) {
+        const ssize_t n = ::read(m_impl->m_stderr_fd, buffer.data(), buffer.size());
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return std::unexpected(ProcessError::READ_FAILED);
+        }
+        if (n == 0) {
+            return std::unexpected(ProcessError::READ_EOF);
+        }
+        return static_cast<std::size_t>(n);
+    }
+}
+
 bool ChildProcess::IsRunning() const noexcept {
     if (m_impl == nullptr || m_impl->m_pid <= 0) {
         return false;
     }
     int status = 0;
     return ::waitpid(m_impl->m_pid, &status, WNOHANG) == 0;
+}
+
+std::uint64_t ChildProcess::ProcessId() const noexcept {
+    return (m_impl != nullptr && m_impl->m_pid > 0) ? static_cast<std::uint64_t>(m_impl->m_pid)
+                                                    : 0U;
 }
 #endif
 

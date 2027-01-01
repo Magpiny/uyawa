@@ -250,6 +250,123 @@ std::optional<std::string> read_git_branch_name(const std::filesystem::path &wor
     return std::nullopt;
 }
 
+GitRepoStatus parse_git_status_porcelain(std::string_view porcelain_output) {
+    GitRepoStatus st;
+    st.m_is_repo = true;
+
+    std::size_t pos = 0U;
+    while (pos < porcelain_output.size()) {
+        const std::size_t nl = porcelain_output.find('\n', pos);
+        const std::size_t end = (nl == std::string_view::npos) ? porcelain_output.size() : nl;
+        std::string_view line = porcelain_output.substr(pos, end - pos);
+        if (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1U);
+        }
+        pos = (nl == std::string_view::npos) ? porcelain_output.size() : (nl + 1U);
+        if (line.empty()) {
+            continue;
+        }
+
+        if (line.starts_with("## ")) {
+            std::string_view hdr = line.substr(3U);
+            // Parse "[ahead N, behind M]" suffix if present.
+            if (const auto lb = hdr.rfind(" [");
+                lb != std::string_view::npos && hdr.back() == ']') {
+                const std::string_view meta = hdr.substr(lb + 2U, hdr.size() - lb - 3U);
+                auto parse_num = [&](std::string_view key) -> std::uint32_t {
+                    const auto kpos = meta.find(key);
+                    if (kpos == std::string_view::npos) {
+                        return 0U;
+                    }
+                    std::size_t i = kpos + key.size();
+                    std::uint32_t val = 0U;
+                    while (i < meta.size() && meta[i] >= '0' && meta[i] <= '9') {
+                        val = (val * 10U) + static_cast<std::uint32_t>(meta[i] - '0');
+                        ++i;
+                    }
+                    return val;
+                };
+                st.m_ahead = parse_num("ahead ");
+                st.m_behind = parse_num("behind ");
+                hdr = hdr.substr(0U, lb);
+            }
+            constexpr std::string_view kNoCommits = "No commits yet on ";
+            constexpr std::string_view kInitial = "Initial commit on ";
+            if (hdr.starts_with(kNoCommits)) {
+                hdr.remove_prefix(kNoCommits.size());
+            } else if (hdr.starts_with(kInitial)) {
+                hdr.remove_prefix(kInitial.size());
+            }
+            if (const auto dots = hdr.find("..."); dots != std::string_view::npos) {
+                hdr = hdr.substr(0U, dots);
+            }
+            if (!hdr.empty() && !hdr.starts_with("HEAD (")) {
+                st.m_branch = std::string(hdr);
+            }
+            continue;
+        }
+
+        if (line.size() < 2U) {
+            continue;
+        }
+        const char x = line[0];
+        const char y = line[1];
+        if (x == '?' && y == '?') {
+            ++st.m_added;
+        } else if (x == '!' && y == '!') {
+            continue;  // Ignored
+        } else if (x == 'D' || y == 'D') {
+            ++st.m_deleted;
+        } else if (x == 'A' || y == 'A') {
+            ++st.m_added;
+        } else if (x != ' ' || y != ' ') {
+            ++st.m_modified;
+        }
+    }
+    return st;
+}
+
+GitRepoStatus read_git_repo_status(const std::filesystem::path &workspace_root) {
+    const auto repo_root = find_git_repo_root(workspace_root);
+    if (!repo_root.has_value()) {
+        return {};
+    }
+
+    auto proc = uyawa::platform::ChildProcess::Spawn(uyawa::platform::ProcessConfig{
+        .m_executable = "git",
+        .m_args = {"--no-pager", "status", "--porcelain=v1", "--branch"},
+        .m_working_dir = *repo_root,
+        .m_suppress_stderr = true,
+    });
+    if (!proc) {
+        GitRepoStatus fallback;
+        fallback.m_is_repo = true;
+        if (auto b = read_git_branch_name(*repo_root); b) {
+            fallback.m_branch = *b;
+        }
+        return fallback;
+    }
+    proc->CloseStdin();
+
+    std::string output;
+    std::array<char, 4096> chunk{};
+    while (output.size() < 262144U) {
+        const auto got = proc->ReadStdout(chunk);
+        if (!got || *got == 0U) {
+            break;
+        }
+        output.append(chunk.data(), *got);
+    }
+
+    GitRepoStatus st = parse_git_status_porcelain(output);
+    if (st.m_branch.empty()) {
+        if (auto b = read_git_branch_name(*repo_root); b) {
+            st.m_branch = *b;
+        }
+    }
+    return st;
+}
+
 std::optional<std::string> read_git_head_file_content(const std::filesystem::path &file_path) {
     std::error_code ec;
     const auto abs_file = std::filesystem::weakly_canonical(file_path, ec);
@@ -269,6 +386,7 @@ std::optional<std::string> read_git_head_file_content(const std::filesystem::pat
         .m_executable = "git",
         .m_args = {"--no-pager", "show", spec},
         .m_working_dir = *repo_root,
+        .m_suppress_stderr = true,
     });
     if (!proc) {
         return std::nullopt;
@@ -291,6 +409,7 @@ std::optional<std::string> read_git_head_file_content(const std::filesystem::pat
             .m_executable = "git",
             .m_args = {"ls-files", "--error-unmatch", rel.generic_string()},
             .m_working_dir = *repo_root,
+            .m_suppress_stderr = true,
         });
         if (!check) {
             return std::nullopt;
@@ -337,6 +456,7 @@ std::optional<GitBlameInfo> read_git_blame_line(const std::filesystem::path &fil
         .m_args = {"--no-pager", "blame", "--porcelain", "-L", line_spec, "--",
                    rel.generic_string()},
         .m_working_dir = *repo_root,
+        .m_suppress_stderr = true,
     });
     if (!proc) {
         return std::nullopt;

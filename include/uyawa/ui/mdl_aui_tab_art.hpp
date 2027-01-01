@@ -29,6 +29,8 @@ class MdlAuiTabArt final : public wxAuiSimpleTabArt {
     void DrawTab(wxDC &dc, wxWindow *wnd, const wxAuiNotebookPage &page, const wxRect &in_rect,
                  int close_button_state, wxRect *out_tab_rect, wxRect *out_button_rect,
                  int *x_extent) override;
+    void DrawButton(wxDC &dc, wxWindow *wnd, const wxRect &in_rect, int bitmap_id, int button_state,
+                    int orientation, wxRect *out_rect) override;
 
    private:
     const uyawa::theme::ThemeRegistry *m_registry{nullptr};

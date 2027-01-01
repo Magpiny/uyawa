@@ -15,14 +15,18 @@
 #include <wx/aui/framemanager.h>
 #include <wx/frame.h>
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
+#include <unordered_set>
 
 #include "uyawa/lsp/lsp_session_manager.hpp"
 #include "uyawa/plugin/plugin_host.hpp"
 #include "uyawa/render/gpu_probe.hpp"
+#include "uyawa/services/git_gutter_service.hpp"
 #include "uyawa/services/session_service.hpp"
 #include "uyawa/services/settings_service.hpp"
 #include "uyawa/services/workspace_indexer.hpp"
@@ -48,7 +52,7 @@ namespace uyawa::ui {
 /// while keeping full in-window split/tab docking; enables tear-off floats on Win32 & X11.
 class MainFrame final : public wxFrame {
    public:
-    explicit MainFrame(const wxString &title, bool force_software = false);
+    explicit MainFrame(const wxString &title, bool force_software = false, bool safe_mode = false);
     ~MainFrame() override;
 
     void OpenNewEditorTab(const std::string &caption, uyawa::core::TextBuffer buffer,
@@ -94,7 +98,12 @@ class MainFrame final : public wxFrame {
     void DoReplaceOne(const std::string &replacement);
     void DoReplaceAll(const std::string &replacement);
     void DoOpenSettingsDialog();
+    void DoToggleThemePicker();
+    void PositionThemePicker();
     void DoOpenExtensionsDialog();
+    void DoLanguageServersDialog(std::string_view initial_server_key = {});
+    void DoReloadLanguageServers();
+    void CheckMissingLspForFile(const std::filesystem::path &path);
     void DoSelectSystemFont();
     void DoAdjustFontSize(int delta_px);
     void DoToggleTerminal();
@@ -124,6 +133,9 @@ class MainFrame final : public wxFrame {
     void SyncRecentItemsToWelcome();
 
     [[nodiscard]] EditorCanvasConfig BuildCanvasConfig() const noexcept;
+    [[nodiscard]] wxWindow *PageContent(std::size_t page_index) const;
+    [[nodiscard]] int FindPageForContent(const wxWindow *content) const;
+    [[nodiscard]] BreadcrumbsBar *ActiveBreadcrumbs() const;
     [[nodiscard]] EditorCanvas *ActiveCanvas() const;
     [[nodiscard]] std::string DisplayLanguageForCanvas(const EditorCanvas *canvas) const;
     [[nodiscard]] bool ConfirmCloseTab(std::size_t page_index);
@@ -141,6 +153,7 @@ class MainFrame final : public wxFrame {
     std::filesystem::path m_settings_file;
     std::filesystem::path m_session_file;
     std::filesystem::path m_plugins_dir;
+    std::filesystem::path m_bundled_plugins_dir;
     std::vector<std::filesystem::path> m_recent_folders;
     std::vector<std::filesystem::path> m_recent_files;
     bool m_has_workspace{false};
@@ -154,12 +167,15 @@ class MainFrame final : public wxFrame {
     uyawa::render::GpuAdapterDescriptor m_gpu_adapter;
     uyawa::render::GpuProbeDecision m_gpu_decision;
     bool m_force_software{false};
+    bool m_safe_mode{false};
     std::string m_git_branch;
+    uyawa::services::GitRepoStatus m_git_status;
     std::string m_font_family;
     std::filesystem::path m_font_path;
     float m_ui_scale{1.0F};
     uyawa::services::WorkspaceIndexer m_workspace_indexer;
     uyawa::lsp::LspSessionManager m_lsp_manager;
+    std::unordered_set<std::string> m_warned_missing_lsps;
     wxAuiManager m_aui_manager;
     MdlAuiDockArt *m_dock_art{nullptr};
     CollapsibleSidebar *m_sidebar{nullptr};
@@ -172,8 +188,10 @@ class MainFrame final : public wxFrame {
     TagbarPanel *m_tagbar{nullptr};
     DebugPanel *m_debug_panel{nullptr};
     StatusBar *m_status_bar{nullptr};
+    wxPanel *m_theme_picker{nullptr};
     wxString m_default_perspective;
     std::uint32_t m_untitled_counter{1};
+    std::shared_ptr<std::atomic<bool>> m_alive{std::make_shared<std::atomic<bool>>(true)};
 };
 
 }  // namespace uyawa::ui

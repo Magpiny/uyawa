@@ -112,7 +112,7 @@ CollapsibleSidebar::CollapsibleSidebar(wxWindow *parent,
                                        const uyawa::theme::ThemeRegistry &registry,
                                        SidebarActionCallback on_action,
                                        SidebarExplorerCallbacks explorer_cbs)
-    : wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE),
+    : wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxWANTS_CHARS | wxBORDER_NONE),
       m_registry(&registry),
       m_on_action(std::move(on_action)),
       m_explorer_cbs(std::move(explorer_cbs)) {
@@ -136,7 +136,21 @@ CollapsibleSidebar::CollapsibleSidebar(wxWindow *parent,
     Bind(wxEVT_MOUSEWHEEL, &CollapsibleSidebar::OnMouseWheel, this);
     Bind(wxEVT_LEFT_DOWN, &CollapsibleSidebar::OnLeftDown, this);
     Bind(wxEVT_LEFT_UP, &CollapsibleSidebar::OnLeftUp, this);
+    Bind(wxEVT_MOUSE_CAPTURE_LOST, [this](wxMouseCaptureLostEvent &) {
+        m_dragging_scrollbar = false;
+        m_hover_scrollbar = false;
+        Refresh(false);
+    });
     Bind(wxEVT_RIGHT_DOWN, &CollapsibleSidebar::OnRightDown, this);
+    Bind(wxEVT_KEY_DOWN, &CollapsibleSidebar::OnKeyDown, this);
+    Bind(wxEVT_SET_FOCUS, [this](wxFocusEvent &evt) {
+        Refresh(false);
+        evt.Skip();
+    });
+    Bind(wxEVT_KILL_FOCUS, [this](wxFocusEvent &evt) {
+        Refresh(false);
+        evt.Skip();
+    });
     m_fs_poll_timer.Bind(wxEVT_TIMER, [this](wxTimerEvent &) {
         if (!IsShownOnScreen() || m_workspace_root.empty() || m_state != SidebarState::EXPANDED) {
             return;
@@ -186,6 +200,7 @@ void CollapsibleSidebar::SetWorkspaceRoot(const fs::path &root) {
     m_expanded_dirs.clear();
     m_scroll_y = 0;
     m_hover_index = -1;
+    m_selected_index = -1;
 
     m_gitignore = uyawa::services::GitignoreFilter{};
     m_gitignore.LoadFromFileIfExists(m_workspace_root / ".gitignore");
@@ -484,7 +499,7 @@ void CollapsibleSidebar::OnMouseMove(wxMouseEvent &evt) {
     const auto sb = ComputeScrollbarGeometry(sz);
 
     if (m_dragging_scrollbar) {
-        if (!evt.Dragging()) {
+        if (!evt.Dragging() || !evt.LeftIsDown()) {
             m_dragging_scrollbar = false;
             if (HasCapture()) {
                 ReleaseMouse();
@@ -612,6 +627,8 @@ void CollapsibleSidebar::OnLeftDown(wxMouseEvent &evt) {
 
         const int idx = HitTestExpandedRow(pt);
         if (idx >= 0 && static_cast<std::size_t>(idx) < m_visible_nodes.size()) {
+            SetFocus();
+            m_selected_index = idx;
             const auto node = m_visible_nodes[static_cast<std::size_t>(idx)];
             if (node.m_is_dir) {
                 if (m_expanded_dirs.contains(node.m_path)) {
@@ -621,11 +638,132 @@ void CollapsibleSidebar::OnLeftDown(wxMouseEvent &evt) {
                 }
                 RebuildVisibleNodes();
                 Refresh(false);
-            } else if (m_explorer_cbs.m_on_open_file) {
-                m_explorer_cbs.m_on_open_file(node.m_path);
+            } else {
+                Refresh(false);
+                if (m_explorer_cbs.m_on_open_file) {
+                    m_explorer_cbs.m_on_open_file(node.m_path);
+                }
             }
         }
     }
+}
+
+void CollapsibleSidebar::EnsureRowVisible(int index) {
+    if (index < 0 || static_cast<std::size_t>(index) >= m_visible_nodes.size()) {
+        return;
+    }
+    const wxSize sz = GetClientSize();
+    const int header_h = FromDIP(HEADER_HEIGHT_DIP);
+    const int view_h = std::max(1, sz.GetHeight() - header_h);
+    const int row_h = RowHeightPx();
+    const int row_top = index * row_h;
+    const int row_bottom = row_top + row_h;
+    if (row_top < m_scroll_y) {
+        m_scroll_y = row_top;
+    } else if (row_bottom > m_scroll_y + view_h) {
+        m_scroll_y = row_bottom - view_h;
+    }
+    const auto sb = ComputeScrollbarGeometry(sz);
+    m_scroll_y = sb.m_visible ? std::clamp(m_scroll_y, 0, sb.m_max_scroll) : 0;
+}
+
+void CollapsibleSidebar::OnKeyDown(wxKeyEvent &evt) {
+    if (m_state != SidebarState::EXPANDED || m_visible_nodes.empty()) {
+        evt.Skip();
+        return;
+    }
+    const int key = evt.GetKeyCode();
+    const int count = static_cast<int>(m_visible_nodes.size());
+    if (m_selected_index < 0 || m_selected_index >= count) {
+        // Seed selection from active file if present, otherwise first item.
+        m_selected_index = 0;
+        for (int i = 0; i < count; ++i) {
+            if (!m_visible_nodes[static_cast<std::size_t>(i)].m_is_dir &&
+                m_visible_nodes[static_cast<std::size_t>(i)].m_path == m_active_file) {
+                m_selected_index = i;
+                break;
+            }
+        }
+    }
+
+    if (key == WXK_DOWN) {
+        m_selected_index = std::min(count - 1, m_selected_index + 1);
+        EnsureRowVisible(m_selected_index);
+        Refresh(false);
+        return;
+    }
+    if (key == WXK_UP) {
+        m_selected_index = std::max(0, m_selected_index - 1);
+        EnsureRowVisible(m_selected_index);
+        Refresh(false);
+        return;
+    }
+    if (key == WXK_HOME) {
+        m_selected_index = 0;
+        EnsureRowVisible(m_selected_index);
+        Refresh(false);
+        return;
+    }
+    if (key == WXK_END) {
+        m_selected_index = count - 1;
+        EnsureRowVisible(m_selected_index);
+        Refresh(false);
+        return;
+    }
+    if (key == WXK_RIGHT) {
+        const auto node = m_visible_nodes[static_cast<std::size_t>(m_selected_index)];
+        if (node.m_is_dir) {
+            if (!m_expanded_dirs.contains(node.m_path)) {
+                m_expanded_dirs.insert(node.m_path);
+                RebuildVisibleNodes();
+            } else if (m_selected_index + 1 < static_cast<int>(m_visible_nodes.size()) &&
+                       m_visible_nodes[static_cast<std::size_t>(m_selected_index + 1)].m_depth >
+                           node.m_depth) {
+                ++m_selected_index;
+            }
+            EnsureRowVisible(m_selected_index);
+            Refresh(false);
+        }
+        return;
+    }
+    if (key == WXK_LEFT) {
+        const auto node = m_visible_nodes[static_cast<std::size_t>(m_selected_index)];
+        if (node.m_is_dir && m_expanded_dirs.contains(node.m_path)) {
+            m_expanded_dirs.erase(node.m_path);
+            RebuildVisibleNodes();
+            EnsureRowVisible(m_selected_index);
+            Refresh(false);
+        } else if (node.m_depth > 0U) {
+            // Jump up to the enclosing parent directory.
+            for (int i = m_selected_index - 1; i >= 0; --i) {
+                if (m_visible_nodes[static_cast<std::size_t>(i)].m_is_dir &&
+                    m_visible_nodes[static_cast<std::size_t>(i)].m_depth < node.m_depth) {
+                    m_selected_index = i;
+                    EnsureRowVisible(m_selected_index);
+                    Refresh(false);
+                    break;
+                }
+            }
+        }
+        return;
+    }
+    if (key == WXK_RETURN || key == WXK_NUMPAD_ENTER || key == WXK_SPACE) {
+        const auto node = m_visible_nodes[static_cast<std::size_t>(m_selected_index)];
+        if (node.m_is_dir) {
+            if (m_expanded_dirs.contains(node.m_path)) {
+                m_expanded_dirs.erase(node.m_path);
+            } else {
+                m_expanded_dirs.insert(node.m_path);
+            }
+            RebuildVisibleNodes();
+            EnsureRowVisible(m_selected_index);
+            Refresh(false);
+        } else if (m_explorer_cbs.m_on_open_file) {
+            m_explorer_cbs.m_on_open_file(node.m_path);
+        }
+        return;
+    }
+    evt.Skip();
 }
 
 void CollapsibleSidebar::OnLeftUp(wxMouseEvent & /*evt*/) {
@@ -945,7 +1083,12 @@ void CollapsibleSidebar::PaintExpanded(wxDC &dc, wxSize sz) {
             !node.m_is_dir && !m_active_file.empty() && node.m_path == m_active_file;
         const wxRect row_rect(FromDIP(4), y + FromDIP(1), sz.GetWidth() - FromDIP(10),
                               row_h - FromDIP(2));
-        if (is_active) {
+        const bool is_selected = (static_cast<int>(i) == m_selected_index && HasFocus());
+        if (is_selected) {
+            dc.SetPen(wxPen(to_wx_colour(ui.m_accent), 1));
+            dc.SetBrush(wxBrush(to_wx_colour(ui.m_selection_bg)));
+            dc.DrawRoundedRectangle(row_rect, static_cast<double>(rad));
+        } else if (is_active) {
             dc.SetPen(*wxTRANSPARENT_PEN);
             dc.SetBrush(wxBrush(to_wx_colour(ui.m_selection_bg)));
             dc.DrawRoundedRectangle(row_rect, static_cast<double>(rad));
@@ -1003,22 +1146,22 @@ void CollapsibleSidebar::PaintExpanded(wxDC &dc, wxSize sz) {
         dc.DrawText(label, cur_x, y + ((row_h - ext.GetHeight()) / 2));
     }
 
-    // Interactive draggable MDL vertical scrollbar when tree overflows.
+    // Sleek, low-glare MDL vertical scrollbar (fades when idle, expands on hover/drag).
     const auto sb = ComputeScrollbarGeometry(sz);
     if (sb.m_visible) {
         const bool active = m_hover_scrollbar || m_dragging_scrollbar;
-        if (active) {
+        const bool sidebar_hovered = (m_hover_index != -1) || active;
+        if (sidebar_hovered) {
+            const int sb_w = FromDIP(active ? 6 : 4);
+            const int sb_x = sz.GetWidth() - sb_w - FromDIP(3);
+            const auto thumb_col = m_dragging_scrollbar
+                                       ? to_wx_colour(ui.m_accent, 210U)
+                                       : to_wx_colour(ui.m_text_muted, active ? 150U : 72U);
             dc.SetPen(*wxTRANSPARENT_PEN);
-            dc.SetBrush(wxBrush(to_wx_colour(ui.m_sunken)));
-            dc.DrawRectangle(sb.m_track);
+            dc.SetBrush(wxBrush(thumb_col));
+            dc.DrawRoundedRectangle(sb_x, sb.m_thumb.GetTop(), sb_w, sb.m_thumb.GetHeight(),
+                                    static_cast<double>(sb_w) * 0.5);
         }
-        const int sb_w = FromDIP(active ? 8 : 6);
-        const int sb_x = sz.GetWidth() - sb_w - FromDIP(3);
-        const auto thumb_col = m_dragging_scrollbar ? ui.m_accent : ui.m_border_strong;
-        dc.SetPen(*wxTRANSPARENT_PEN);
-        dc.SetBrush(wxBrush(to_wx_colour(thumb_col)));
-        dc.DrawRoundedRectangle(sb_x, sb.m_thumb.GetTop(), sb_w, sb.m_thumb.GetHeight(),
-                                static_cast<double>(FromDIP(3)));
     }
     dc.DestroyClippingRegion();
 }

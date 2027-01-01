@@ -13,9 +13,11 @@
 
 #include <wx/clipbrd.h>
 #include <wx/dataobj.h>
+#include <wx/dcbuffer.h>
 #include <wx/dialog.h>
 #include <wx/dirdlg.h>
 #include <wx/filedlg.h>
+#include <wx/graphics.h>
 #include <wx/icon.h>
 #include <wx/listbox.h>
 #include <wx/menu.h>
@@ -28,12 +30,15 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <format>
 #include <fstream>
 #include <sstream>
 #include <string_view>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
@@ -60,6 +65,7 @@
 #include "uyawa/ui/font_catalog.hpp"
 #include "uyawa/ui/icon_library.hpp"
 #include "uyawa/ui/image_canvas.hpp"
+#include "uyawa/ui/language_servers_dialog.hpp"
 #include "uyawa/ui/markdown_preview_canvas.hpp"
 #include "uyawa/ui/mdl_aui_tab_art.hpp"
 #include "uyawa/ui/mdl_dialogs.hpp"
@@ -69,6 +75,51 @@
 namespace uyawa::ui {
 
 namespace {
+
+class TabPageHost final : public wxPanel {
+   public:
+    TabPageHost(wxWindow *parent, const uyawa::theme::ThemeRegistry &registry)
+        : wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE),
+          m_registry(&registry) {
+        SetBackgroundColour(to_wx_colour(registry.Active().m_ui.m_canvas));
+        Bind(wxEVT_SHOW, [this](wxShowEvent &evt) {
+            if (evt.IsShown()) {
+                Layout();
+                if (auto *canvas = dynamic_cast<EditorCanvas *>(m_content); canvas != nullptr) {
+                    canvas->OnHostShown();
+                }
+            }
+            evt.Skip();
+        });
+    }
+
+    void Attach(BreadcrumbsBar *breadcrumbs, wxWindow *content) {
+        m_breadcrumbs = breadcrumbs;
+        m_content = content;
+        auto *sz = new wxBoxSizer(wxVERTICAL);
+        if (m_breadcrumbs != nullptr) {
+            sz->Add(m_breadcrumbs, 0, wxEXPAND);
+        }
+        sz->Add(m_content, 1, wxEXPAND);
+        SetSizer(sz);
+    }
+
+    void ApplyTheme() {
+        SetBackgroundColour(to_wx_colour(m_registry->Active().m_ui.m_canvas));
+        if (m_breadcrumbs != nullptr) {
+            m_breadcrumbs->ApplyTheme();
+        }
+        Refresh(false);
+    }
+
+    [[nodiscard]] BreadcrumbsBar *Breadcrumbs() const noexcept { return m_breadcrumbs; }
+    [[nodiscard]] wxWindow *Content() const noexcept { return m_content; }
+
+   private:
+    const uyawa::theme::ThemeRegistry *m_registry{nullptr};
+    BreadcrumbsBar *m_breadcrumbs{nullptr};
+    wxWindow *m_content{nullptr};
+};
 
 enum MenuCommandId : int {
     ID_FILE_NEW_TAB = wxID_HIGHEST + 100,
@@ -125,6 +176,8 @@ enum MenuCommandId : int {
 
     ID_SETTINGS_PREFERENCES,
     ID_SETTINGS_EXTENSIONS,
+    ID_SETTINGS_LSP_SERVERS,
+    ID_SETTINGS_LSP_RELOAD,
     ID_SETTINGS_LINE_NUMBERS,
     ID_SETTINGS_ACTIVE_LINE,
     ID_SETTINGS_FONT_INC,
@@ -171,6 +224,308 @@ constexpr std::array<BuiltinThemeChoice, 10> kThemeChoices{{
     {"Jioni Light", uyawa::theme::ThemeId::JIONI, uyawa::theme::Polarity::LIGHT},
 }};
 
+/// @brief Owner-drawn MDL v2.0 floating Theme Switcher popup anchored above StatusBar.
+class MdlThemePickerPopup final : public wxPanel {
+   public:
+    using SelectCallback =
+        std::function<void(uyawa::theme::ThemeId id, uyawa::theme::Polarity polarity)>;
+
+    MdlThemePickerPopup(wxWindow *parent, const uyawa::theme::ThemeRegistry &registry,
+                        SelectCallback on_select, std::function<void()> on_dismiss)
+        : wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                  wxBORDER_NONE | wxWANTS_CHARS),
+          m_registry(registry),
+          m_on_select(std::move(on_select)),
+          m_on_dismiss(std::move(on_dismiss)) {
+        SetBackgroundStyle(wxBG_STYLE_PAINT);
+
+        m_rows.push_back(
+            Row{true, "DARK", uyawa::theme::ThemeId::MAWE, uyawa::theme::Polarity::DARK});
+        for (const auto &c : kThemeChoices) {
+            if (c.m_polarity == uyawa::theme::Polarity::DARK) {
+                m_rows.push_back(Row{false, c.m_label, c.m_id, c.m_polarity});
+            }
+        }
+        m_rows.push_back(
+            Row{true, "LIGHT", uyawa::theme::ThemeId::MAWE, uyawa::theme::Polarity::LIGHT});
+        for (const auto &c : kThemeChoices) {
+            if (c.m_polarity == uyawa::theme::Polarity::LIGHT) {
+                m_rows.push_back(Row{false, c.m_label, c.m_id, c.m_polarity});
+            }
+        }
+
+        const int w = FromDIP(236);
+        const int h = ComputeTotalHeight();
+        SetSize(wxSize(w, h));
+        SetMinSize(wxSize(w, h));
+
+        Bind(wxEVT_PAINT, &MdlThemePickerPopup::OnPaint, this);
+        Bind(wxEVT_MOTION, &MdlThemePickerPopup::OnMouseMove, this);
+        Bind(wxEVT_LEAVE_WINDOW, [this](wxMouseEvent &) {
+            if (m_hover_row != -1) {
+                m_hover_row = -1;
+                SetCursor(wxNullCursor);
+                Refresh(false);
+            }
+        });
+        Bind(wxEVT_LEFT_UP, &MdlThemePickerPopup::OnLeftUp, this);
+        Bind(wxEVT_KEY_DOWN, &MdlThemePickerPopup::OnKeyDown, this);
+        Bind(wxEVT_KILL_FOCUS, [this](wxFocusEvent &evt) {
+            if (IsShown() && m_on_dismiss) {
+                m_last_dismiss_at = std::chrono::steady_clock::now();
+                m_on_dismiss();
+            }
+            evt.Skip();
+        });
+    }
+
+    [[nodiscard]] bool RecentlyDismissed() const noexcept {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - m_last_dismiss_at)
+                   .count() < 220;
+    }
+
+    void SyncHighlightToActive() {
+        m_hover_row = -1;
+        for (std::size_t i = 0U; i < m_rows.size(); ++i) {
+            if (!m_rows[i].m_is_header && m_rows[i].m_id == m_registry.ActiveFamilyId() &&
+                m_rows[i].m_polarity == m_registry.ActivePolarity()) {
+                m_hover_row = static_cast<int>(i);
+                break;
+            }
+        }
+        Refresh(false);
+    }
+
+   private:
+    struct Row {
+        bool m_is_header{false};
+        std::string m_label;
+        uyawa::theme::ThemeId m_id{uyawa::theme::ThemeId::MAWE};
+        uyawa::theme::Polarity m_polarity{uyawa::theme::Polarity::DARK};
+    };
+
+    [[nodiscard]] int HeaderHeight() const { return FromDIP(32); }
+    [[nodiscard]] int SectionHeight() const { return FromDIP(22); }
+    [[nodiscard]] int ItemHeight() const { return FromDIP(28); }
+
+    [[nodiscard]] int ComputeTotalHeight() const {
+        int y = HeaderHeight() + FromDIP(6);
+        for (const auto &r : m_rows) {
+            y += r.m_is_header ? SectionHeight() : ItemHeight();
+        }
+        return y + FromDIP(8);
+    }
+
+    [[nodiscard]] int HitTestRow(int py) const {
+        int y = HeaderHeight() + FromDIP(6);
+        for (std::size_t i = 0U; i < m_rows.size(); ++i) {
+            const int rh = m_rows[i].m_is_header ? SectionHeight() : ItemHeight();
+            if (py >= y && py < y + rh) {
+                return m_rows[i].m_is_header ? -1 : static_cast<int>(i);
+            }
+            y += rh;
+        }
+        return -1;
+    }
+
+    void OnMouseMove(wxMouseEvent &evt) {
+        const int hit = HitTestRow(evt.GetPosition().y);
+        if (hit != m_hover_row) {
+            m_hover_row = hit;
+            SetCursor(hit >= 0 ? wxCursor(wxCURSOR_HAND) : wxNullCursor);
+            Refresh(false);
+        }
+    }
+
+    void OnLeftUp(wxMouseEvent &evt) {
+        const int hit = HitTestRow(evt.GetPosition().y);
+        if (hit >= 0 && static_cast<std::size_t>(hit) < m_rows.size() &&
+            !m_rows[static_cast<std::size_t>(hit)].m_is_header) {
+            const auto &row = m_rows[static_cast<std::size_t>(hit)];
+            if (m_on_select) {
+                m_on_select(row.m_id, row.m_polarity);
+            }
+            if (m_on_dismiss) {
+                m_on_dismiss();
+            }
+        }
+    }
+
+    void OnKeyDown(wxKeyEvent &evt) {
+        const int key = evt.GetKeyCode();
+        if (key == WXK_ESCAPE) {
+            if (m_on_dismiss) {
+                m_on_dismiss();
+            }
+            return;
+        }
+        if (key == WXK_DOWN || key == WXK_UP) {
+            const int dir = (key == WXK_DOWN) ? 1 : -1;
+            int idx = m_hover_row;
+            const int n = static_cast<int>(m_rows.size());
+            for (int step = 0; step < n; ++step) {
+                idx = (idx + dir + n) % n;
+                if (!m_rows[static_cast<std::size_t>(idx)].m_is_header) {
+                    m_hover_row = idx;
+                    Refresh(false);
+                    break;
+                }
+            }
+            return;
+        }
+        if (key == WXK_RETURN || key == WXK_NUMPAD_ENTER || key == WXK_SPACE) {
+            if (m_hover_row >= 0 && static_cast<std::size_t>(m_hover_row) < m_rows.size() &&
+                !m_rows[static_cast<std::size_t>(m_hover_row)].m_is_header) {
+                const auto &row = m_rows[static_cast<std::size_t>(m_hover_row)];
+                if (m_on_select) {
+                    m_on_select(row.m_id, row.m_polarity);
+                }
+                if (m_on_dismiss) {
+                    m_on_dismiss();
+                }
+            }
+            return;
+        }
+        evt.Skip();
+    }
+
+    void OnPaint(wxPaintEvent &) {
+        wxAutoBufferedPaintDC dc(this);
+        const auto &theme = m_registry.Active();
+        const auto &ui = theme.m_ui;
+        const bool is_dark = (theme.m_polarity == uyawa::theme::Polarity::DARK);
+        const wxSize sz = GetClientSize();
+        const double card_r = static_cast<double>(FromDIP(10));
+
+        // Base fill matching canvas edge behind rounded corners.
+        dc.SetPen(*wxTRANSPARENT_PEN);
+        dc.SetBrush(wxBrush(to_wx_colour(ui.m_canvas)));
+        dc.DrawRectangle(wxRect(sz));
+
+        std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::Create(dc));
+        if (gc) {
+            gc->SetBrush(wxBrush(to_wx_colour(ui.m_surface_elev)));
+            gc->SetPen(wxPen(to_wx_colour(ui.m_border_strong), 1));
+            gc->DrawRoundedRectangle(0.5, 0.5, static_cast<double>(sz.GetWidth() - 1),
+                                     static_cast<double>(sz.GetHeight() - 1), card_r);
+            if (is_dark) {
+                gc->SetPen(
+                    wxPen(wxColour(255, 255, 255, uyawa::theme::alpha::SPECULAR_TOP_RIM), 1));
+                gc->StrokeLine(card_r, 1.5, static_cast<double>(sz.GetWidth()) - card_r, 1.5);
+            }
+        }
+
+        // Header bar ("Color Theme" + "F8")
+        const int hdr_h = HeaderHeight();
+        dc.SetFont(wxFont(wxFontInfo(9.2).Family(wxFONTFAMILY_SWISS).Bold()));
+        dc.SetTextForeground(to_wx_colour(ui.m_text_primary));
+        const wxString hdr_title = "Color Theme";
+        const wxSize hte = dc.GetTextExtent(hdr_title);
+        dc.DrawText(hdr_title, FromDIP(12), (hdr_h - hte.GetHeight()) / 2);
+
+        dc.SetFont(wxFont(wxFontInfo(8.0).Family(wxFONTFAMILY_SWISS)));
+        dc.SetTextForeground(to_wx_colour(ui.m_text_muted));
+        const wxString hint = "F8";
+        const wxSize he = dc.GetTextExtent(hint);
+        dc.DrawText(hint, sz.GetWidth() - FromDIP(12) - he.GetWidth(),
+                    (hdr_h - he.GetHeight()) / 2);
+
+        dc.SetPen(wxPen(to_wx_colour(ui.m_border), 1));
+        dc.DrawLine(1, hdr_h, sz.GetWidth() - 2, hdr_h);
+
+        // Grouped Dark / Light theme rows with 3-color live Tulivu palette swatches
+        const wxFont sec_font(wxFontInfo(7.5).Family(wxFONTFAMILY_SWISS).Bold());
+        const wxFont item_font(wxFontInfo(9.0).Family(wxFONTFAMILY_SWISS));
+        const wxFont item_bold(wxFontInfo(9.0).Family(wxFONTFAMILY_SWISS).Bold());
+
+        int y = hdr_h + FromDIP(6);
+        for (std::size_t i = 0U; i < m_rows.size(); ++i) {
+            const auto &row = m_rows[i];
+            if (row.m_is_header) {
+                const int sh = SectionHeight();
+                dc.SetFont(sec_font);
+                dc.SetTextForeground(to_wx_colour(ui.m_text_muted));
+                const wxString sl = wxString::FromUTF8(row.m_label);
+                const wxSize ste = dc.GetTextExtent(sl);
+                dc.DrawText(sl, FromDIP(12), y + (sh - ste.GetHeight()) / 2 + FromDIP(1));
+                y += sh;
+                continue;
+            }
+
+            const int ih = ItemHeight();
+            const bool is_active = (row.m_id == m_registry.ActiveFamilyId() &&
+                                    row.m_polarity == m_registry.ActivePolarity());
+            const bool is_hovered = (static_cast<int>(i) == m_hover_row);
+
+            if (gc && (is_active || is_hovered)) {
+                const wxColour pill_bg =
+                    is_active ? to_wx_colour(ui.m_selection_bg)
+                              : to_wx_colour(ui.m_surface_elev).ChangeLightness(is_dark ? 116 : 94);
+                gc->SetBrush(wxBrush(pill_bg));
+                gc->SetPen(*wxTRANSPARENT_PEN);
+                gc->DrawRoundedRectangle(
+                    static_cast<double>(FromDIP(6)), static_cast<double>(y + FromDIP(1)),
+                    static_cast<double>(sz.GetWidth() - FromDIP(12)),
+                    static_cast<double>(ih - FromDIP(2)), static_cast<double>(FromDIP(5)));
+                if (is_active) {
+                    gc->SetBrush(wxBrush(to_wx_colour(ui.m_accent)));
+                    gc->DrawRoundedRectangle(static_cast<double>(FromDIP(6)),
+                                             static_cast<double>(y + FromDIP(6)),
+                                             static_cast<double>(FromDIP(3)),
+                                             static_cast<double>(ih - FromDIP(12)), 1.5);
+                }
+            }
+
+            // Miniature Tulivu palette swatch (canvas + accent dot + keyword dot)
+            const auto &preview = uyawa::theme::resolve_builtin_theme(row.m_id, row.m_polarity);
+            const int sw_x = FromDIP(16);
+            const int sw_w = FromDIP(24);
+            const int sw_h = FromDIP(14);
+            const int sw_y = y + (ih - sw_h) / 2;
+            if (gc) {
+                gc->SetBrush(wxBrush(to_wx_colour(preview.m_ui.m_canvas)));
+                gc->SetPen(wxPen(to_wx_colour(preview.m_ui.m_border_strong), 1));
+                gc->DrawRoundedRectangle(static_cast<double>(sw_x), static_cast<double>(sw_y),
+                                         static_cast<double>(sw_w), static_cast<double>(sw_h),
+                                         static_cast<double>(FromDIP(3)));
+                const double dot_d = static_cast<double>(FromDIP(5));
+                const double dot_y =
+                    static_cast<double>(sw_y) + (static_cast<double>(sw_h) - dot_d) * 0.5;
+                gc->SetPen(*wxTRANSPARENT_PEN);
+                gc->SetBrush(wxBrush(to_wx_colour(preview.m_ui.m_accent)));
+                gc->DrawEllipse(static_cast<double>(sw_x + FromDIP(4)), dot_y, dot_d, dot_d);
+                gc->SetBrush(wxBrush(to_wx_colour(preview.m_syntax.m_keyword)));
+                gc->DrawEllipse(static_cast<double>(sw_x + FromDIP(13)), dot_y, dot_d, dot_d);
+            }
+
+            dc.SetFont(is_active ? item_bold : item_font);
+            dc.SetTextForeground(to_wx_colour(ui.m_text_primary));
+            const wxString lbl = wxString::FromUTF8(row.m_label);
+            const wxSize te = dc.GetTextExtent(lbl);
+            dc.DrawText(lbl, sw_x + sw_w + FromDIP(10), y + (ih - te.GetHeight()) / 2);
+
+            if (is_active) {
+                dc.SetFont(item_bold);
+                dc.SetTextForeground(to_wx_colour(ui.m_accent));
+                const wxString chk = wxString::FromUTF8("✓");
+                const wxSize ce = dc.GetTextExtent(chk);
+                dc.DrawText(chk, sz.GetWidth() - FromDIP(14) - ce.GetWidth(),
+                            y + (ih - ce.GetHeight()) / 2);
+            }
+
+            y += ih;
+        }
+    }
+
+    const uyawa::theme::ThemeRegistry &m_registry;
+    SelectCallback m_on_select;
+    std::function<void()> m_on_dismiss;
+    std::vector<Row> m_rows;
+    int m_hover_row{-1};
+    std::chrono::steady_clock::time_point m_last_dismiss_at{};
+};
+
 }  // namespace
 
 bool MainFrame::IsWaylandSession() noexcept {
@@ -186,9 +541,10 @@ bool MainFrame::IsWaylandSession() noexcept {
 #endif
 }
 
-MainFrame::MainFrame(const wxString &title, bool force_software)
+MainFrame::MainFrame(const wxString &title, bool force_software, bool safe_mode)
     : wxFrame(nullptr, wxID_ANY, title, wxDefaultPosition, wxSize(1280, 800)),
       m_force_software(force_software),
+      m_safe_mode(safe_mode),
       m_lsp_manager([this](const std::string &uri) {
           CallAfter([this, uri]() { HandleLspDiagnosticsPublished(uri); });
       }) {
@@ -222,7 +578,11 @@ MainFrame::MainFrame(const wxString &title, bool force_software)
 
     SidebarExplorerCallbacks explorer_cbs;
     explorer_cbs.m_on_open_file = [this](const std::filesystem::path &path) {
+        const bool keep_sidebar_focus = (m_sidebar != nullptr && m_sidebar->HasFocus());
         OpenFileFromDisk(path);
+        if (keep_sidebar_focus && m_sidebar != nullptr) {
+            m_sidebar->SetFocus();
+        }
     };
     explorer_cbs.m_on_preview_markdown = [this](const std::filesystem::path &path) {
         OpenFileFromDisk(path);
@@ -288,11 +648,11 @@ MainFrame::MainFrame(const wxString &title, bool force_software)
             DoRunFindQuery(m_find_bar->CurrentQuery());
         }
         if (canvas != nullptr) {
-            CallAfter([this]() {
-                if (auto *c = ActiveCanvas(); c != nullptr) {
-                    c->Refresh(false);
-                }
-            });
+            if (auto *host = dynamic_cast<TabPageHost *>(m_notebook->GetCurrentPage());
+                host != nullptr) {
+                host->Layout();
+            }
+            canvas->OnHostShown();
         }
         evt.Skip();
     });
@@ -303,8 +663,7 @@ MainFrame::MainFrame(const wxString &title, bool force_software)
                 evt.Veto();
                 return;
             }
-            if (auto *c = dynamic_cast<EditorCanvas *>(
-                    m_notebook->GetPage(static_cast<std::size_t>(idx)));
+            if (auto *c = dynamic_cast<EditorCanvas *>(PageContent(static_cast<std::size_t>(idx)));
                 c != nullptr && c->FilePath().has_value()) {
                 m_lsp_manager.NotifyClose(*c->FilePath());
             }
@@ -314,8 +673,7 @@ MainFrame::MainFrame(const wxString &title, bool force_software)
     m_notebook->Bind(wxEVT_AUINOTEBOOK_TAB_MIDDLE_UP, [this](wxAuiNotebookEvent &evt) {
         const int idx = evt.GetSelection();
         if (idx != wxNOT_FOUND && ConfirmCloseTab(static_cast<std::size_t>(idx))) {
-            if (auto *c = dynamic_cast<EditorCanvas *>(
-                    m_notebook->GetPage(static_cast<std::size_t>(idx)));
+            if (auto *c = dynamic_cast<EditorCanvas *>(PageContent(static_cast<std::size_t>(idx)));
                 c != nullptr && c->FilePath().has_value()) {
                 m_lsp_manager.NotifyClose(*c->FilePath());
             }
@@ -379,7 +737,42 @@ MainFrame::MainFrame(const wxString &title, bool force_software)
             }
         });
 
-    m_status_bar = new StatusBar(this, m_theme_registry, [this]() { DoToggleDebugPanel(); });
+    StatusBarCallbacks sb_cbs;
+    sb_cbs.m_on_debug_clicked = [this]() { DoToggleDebugPanel(); };
+    sb_cbs.m_on_git_clicked = [this]() {
+        if (ActiveCanvas() != nullptr) {
+            DoOpenSplitDiff();
+        } else {
+            RefreshGitBranch();
+        }
+    };
+    sb_cbs.m_on_diagnostics_clicked = [this]() {
+        if (auto *c = ActiveCanvas(); c != nullptr) {
+            if (c->GoToNextDiagnostic()) {
+                c->SetFocus();
+            } else {
+                ShowToast("No diagnostics in this file");
+            }
+        }
+    };
+    sb_cbs.m_on_position_clicked = [this]() { DoGoToLineDialog(); };
+    sb_cbs.m_on_indent_clicked = [this]() {
+        auto next = m_settings_service.Current();
+        next.m_tab_width = (next.m_tab_width == 2U) ? 4U : ((next.m_tab_width == 4U) ? 8U : 2U);
+        ApplySettingsToWorkspace(next, m_ui_prefs, true);
+        ShowToast(std::format("Indentation: {} ({})", next.m_insert_spaces ? "Spaces" : "Tabs",
+                              next.m_tab_width));
+    };
+    sb_cbs.m_on_language_clicked = [this](const std::string &display_lang) {
+        if (const auto key = m_lsp_manager.ServerKeyForDisplayLanguage(display_lang);
+            key.has_value()) {
+            DoLanguageServersDialog(*key);
+        } else {
+            DoLanguageServersDialog();
+        }
+    };
+    sb_cbs.m_on_theme_clicked = [this]() { DoToggleThemePicker(); };
+    m_status_bar = new StatusBar(this, m_theme_registry, std::move(sb_cbs));
     m_tagbar = new TagbarPanel(this, m_theme_registry, [this](std::uint32_t line) {
         if (auto *c = ActiveCanvas(); c != nullptr) {
             c->GoToLineColumn(line, 1U);
@@ -543,6 +936,12 @@ MainFrame::MainFrame(const wxString &title, bool force_software)
         evt.Skip();
         CallAfter([this]() { UpdateResponsiveLayout(); });
     });
+    Bind(wxEVT_ACTIVATE, [this](wxActivateEvent &evt) {
+        if (evt.GetActive() && m_has_workspace) {
+            RefreshGitBranch();
+        }
+        evt.Skip();
+    });
     Bind(wxEVT_CHAR_HOOK, [this](wxKeyEvent &evt) {
         const int key = evt.GetKeyCode();
         if (key == WXK_F11) {
@@ -582,6 +981,7 @@ MainFrame::MainFrame(const wxString &title, bool force_software)
 }
 
 MainFrame::~MainFrame() {
+    m_alive->store(false);
     m_lsp_manager.ShutdownAll();
     m_workspace_indexer.CancelScan();
     m_aui_manager.UnInit();
@@ -597,31 +997,40 @@ void MainFrame::LoadInitialSettings() {
     }
     const auto &cur = m_settings_service.Current();
     (void)uyawa::services::I18nService::Global().SetLanguage(cur.m_language);
+    m_lsp_manager.ApplyServerPreferences(cur.m_lsp_custom_paths, cur.m_lsp_disabled_servers);
     m_theme_registry.SetBuiltin(cur.m_theme_id, cur.m_polarity);
     const auto def_font = find_default_coding_font();
     m_font_family = def_font.m_family;
     m_font_path = def_font.m_file_path;
 
-    // Auto-discover & load bundled dev plugins (<exe_dir>/plugins) and user plugins.
+    // Auto-discover & load bundled plugins (<exe_dir>/plugins) and user plugins
+    // (~/.config/uyawa/plugins), unless launched in --safe-mode.
     const std::filesystem::path exe_dir =
         std::filesystem::path(wxStandardPaths::Get().GetExecutablePath().utf8_string())
             .parent_path();
     const std::filesystem::path dev_plugins_dir = exe_dir / "plugins";
     std::error_code pec;
     if (std::filesystem::is_directory(dev_plugins_dir, pec) && !pec) {
-        if (m_plugins_dir.empty() || m_plugin_host.DiscoverManifests(m_plugins_dir).empty()) {
-            m_plugins_dir = dev_plugins_dir;
-        }
-        for (const auto &manifest : m_plugin_host.DiscoverManifests(dev_plugins_dir)) {
-            if (!manifest.m_entry_path.empty()) {
-                (void)m_plugin_host.LoadNativePlugin(manifest.m_entry_path);
+        m_bundled_plugins_dir = dev_plugins_dir;
+    }
+
+    if (!m_safe_mode) {
+        const auto is_disabled = [&](std::string_view plugin_id) {
+            return std::find(cur.m_disabled_plugins.begin(), cur.m_disabled_plugins.end(),
+                             plugin_id) != cur.m_disabled_plugins.end();
+        };
+        if (!m_bundled_plugins_dir.empty()) {
+            for (const auto &manifest : m_plugin_host.DiscoverManifests(m_bundled_plugins_dir)) {
+                if (!manifest.m_entry_path.empty() && !is_disabled(manifest.m_id)) {
+                    (void)m_plugin_host.LoadNativePlugin(manifest.m_entry_path);
+                }
             }
         }
-    }
-    if (!m_plugins_dir.empty() && m_plugins_dir != dev_plugins_dir) {
-        for (const auto &manifest : m_plugin_host.DiscoverManifests(m_plugins_dir)) {
-            if (!manifest.m_entry_path.empty()) {
-                (void)m_plugin_host.LoadNativePlugin(manifest.m_entry_path);
+        if (!m_plugins_dir.empty() && m_plugins_dir != m_bundled_plugins_dir) {
+            for (const auto &manifest : m_plugin_host.DiscoverManifests(m_plugins_dir)) {
+                if (!manifest.m_entry_path.empty() && !is_disabled(manifest.m_id)) {
+                    (void)m_plugin_host.LoadNativePlugin(manifest.m_entry_path);
+                }
             }
         }
     }
@@ -724,10 +1133,14 @@ void MainFrame::UpdateResponsiveLayout() {
             m_terminal->ApplyFontConfig(m_font_path, term_px);
         }
         for (std::size_t i = 0U; i < m_notebook->GetPageCount(); ++i) {
-            if (auto *canvas = dynamic_cast<EditorCanvas *>(m_notebook->GetPage(i));
-                canvas != nullptr) {
+            if (auto *host = dynamic_cast<TabPageHost *>(m_notebook->GetPage(i));
+                host != nullptr && host->Breadcrumbs() != nullptr) {
+                host->Breadcrumbs()->SetUiScale(m_ui_scale);
+                host->Layout();
+            }
+            if (auto *canvas = dynamic_cast<EditorCanvas *>(PageContent(i)); canvas != nullptr) {
                 canvas->ApplyConfig(cfg);
-            } else if (auto *diff = dynamic_cast<SplitDiffCanvas *>(m_notebook->GetPage(i));
+            } else if (auto *diff = dynamic_cast<SplitDiffCanvas *>(PageContent(i));
                        diff != nullptr) {
                 diff->SetUiScale(m_ui_scale);
             }
@@ -738,6 +1151,7 @@ void MainFrame::UpdateResponsiveLayout() {
     if (needs_update) {
         m_aui_manager.Update();
     }
+    PositionThemePicker();
 }
 
 void MainFrame::BuildMenuBar() {
@@ -852,6 +1266,8 @@ void MainFrame::BuildMenuBar() {
     settings_menu->Append(ID_SETTINGS_PREFERENCES, tr_wx("&Preferences...", "Ctrl+,"));
     settings_menu->Append(ID_SETTINGS_EXTENSIONS,
                           tr_wx("&Extensions && Plugins...", "Ctrl+Shift+X"));
+    settings_menu->Append(ID_SETTINGS_LSP_SERVERS, tr_wx("Language &Servers..."));
+    settings_menu->Append(ID_SETTINGS_LSP_RELOAD, tr_wx("&Reload Language Servers"));
     settings_menu->AppendSeparator();
     auto *lang_submenu = new wxMenu();
     const auto active_lang = uyawa::services::I18nService::Global().CurrentLanguage();
@@ -1072,7 +1488,7 @@ void MainFrame::BuildMenuBar() {
             m_vim_mode = evt.IsChecked();
             const auto cfg = BuildCanvasConfig();
             for (std::size_t i = 0U; i < m_notebook->GetPageCount(); ++i) {
-                if (auto *c = dynamic_cast<EditorCanvas *>(m_notebook->GetPage(i)); c != nullptr) {
+                if (auto *c = dynamic_cast<EditorCanvas *>(PageContent(i)); c != nullptr) {
                     c->ApplyConfig(cfg);
                 }
             }
@@ -1086,7 +1502,7 @@ void MainFrame::BuildMenuBar() {
             m_show_minimap = evt.IsChecked();
             const auto cfg = BuildCanvasConfig();
             for (std::size_t i = 0U; i < m_notebook->GetPageCount(); ++i) {
-                if (auto *c = dynamic_cast<EditorCanvas *>(m_notebook->GetPage(i)); c != nullptr) {
+                if (auto *c = dynamic_cast<EditorCanvas *>(PageContent(i)); c != nullptr) {
                     c->ApplyConfig(cfg);
                 }
             }
@@ -1098,7 +1514,7 @@ void MainFrame::BuildMenuBar() {
             m_show_git_blame = evt.IsChecked();
             const auto cfg = BuildCanvasConfig();
             for (std::size_t i = 0U; i < m_notebook->GetPageCount(); ++i) {
-                if (auto *c = dynamic_cast<EditorCanvas *>(m_notebook->GetPage(i)); c != nullptr) {
+                if (auto *c = dynamic_cast<EditorCanvas *>(PageContent(i)); c != nullptr) {
                     c->ApplyConfig(cfg);
                 }
             }
@@ -1110,7 +1526,7 @@ void MainFrame::BuildMenuBar() {
             m_show_inline_diagnostics = evt.IsChecked();
             const auto cfg = BuildCanvasConfig();
             for (std::size_t i = 0U; i < m_notebook->GetPageCount(); ++i) {
-                if (auto *c = dynamic_cast<EditorCanvas *>(m_notebook->GetPage(i)); c != nullptr) {
+                if (auto *c = dynamic_cast<EditorCanvas *>(PageContent(i)); c != nullptr) {
                     c->ApplyConfig(cfg);
                 }
             }
@@ -1185,6 +1601,12 @@ void MainFrame::BuildMenuBar() {
     Bind(
         wxEVT_MENU, [this](wxCommandEvent &) { DoOpenExtensionsDialog(); }, ID_SETTINGS_EXTENSIONS);
     Bind(
+        wxEVT_MENU, [this](wxCommandEvent &) { DoLanguageServersDialog(); },
+        ID_SETTINGS_LSP_SERVERS);
+    Bind(
+        wxEVT_MENU, [this](wxCommandEvent &) { DoReloadLanguageServers(); },
+        ID_SETTINGS_LSP_RELOAD);
+    Bind(
         wxEVT_MENU,
         [this](wxCommandEvent &evt) {
             UiEditorPreferences next_ui = m_ui_prefs;
@@ -1216,7 +1638,7 @@ void MainFrame::BuildMenuBar() {
             m_font_bold = evt.IsChecked();
             const auto cfg = BuildCanvasConfig();
             for (std::size_t i = 0U; i < m_notebook->GetPageCount(); ++i) {
-                if (auto *c = dynamic_cast<EditorCanvas *>(m_notebook->GetPage(i)); c != nullptr) {
+                if (auto *c = dynamic_cast<EditorCanvas *>(PageContent(i)); c != nullptr) {
                     c->ApplyConfig(cfg);
                 }
             }
@@ -1228,7 +1650,7 @@ void MainFrame::BuildMenuBar() {
             m_font_italic = evt.IsChecked();
             const auto cfg = BuildCanvasConfig();
             for (std::size_t i = 0U; i < m_notebook->GetPageCount(); ++i) {
-                if (auto *c = dynamic_cast<EditorCanvas *>(m_notebook->GetPage(i)); c != nullptr) {
+                if (auto *c = dynamic_cast<EditorCanvas *>(PageContent(i)); c != nullptr) {
                     c->ApplyConfig(cfg);
                 }
             }
@@ -1295,21 +1717,85 @@ void MainFrame::BuildMenuBar() {
     Bind(wxEVT_MENU, [this](wxCommandEvent &) { DoShowLicense(); }, ID_HELP_LICENSE);
 }
 
+wxWindow *MainFrame::PageContent(std::size_t page_index) const {
+    if (m_notebook == nullptr || page_index >= m_notebook->GetPageCount()) {
+        return nullptr;
+    }
+    wxWindow *page = m_notebook->GetPage(page_index);
+    if (auto *host = dynamic_cast<TabPageHost *>(page); host != nullptr) {
+        return host->Content();
+    }
+    return page;
+}
+
+int MainFrame::FindPageForContent(const wxWindow *content) const {
+    if (m_notebook == nullptr || content == nullptr) {
+        return wxNOT_FOUND;
+    }
+    for (std::size_t i = 0U; i < m_notebook->GetPageCount(); ++i) {
+        if (PageContent(i) == content) {
+            return static_cast<int>(i);
+        }
+    }
+    return wxNOT_FOUND;
+}
+
+BreadcrumbsBar *MainFrame::ActiveBreadcrumbs() const {
+    if (m_notebook != nullptr && m_notebook->GetPageCount() > 0U) {
+        if (auto *host = dynamic_cast<TabPageHost *>(m_notebook->GetCurrentPage());
+            host != nullptr && host->Breadcrumbs() != nullptr) {
+            return host->Breadcrumbs();
+        }
+    }
+    return m_breadcrumbs;
+}
+
 EditorCanvas *MainFrame::ActiveCanvas() const {
     if (m_notebook == nullptr || m_notebook->GetPageCount() == 0U) {
         return nullptr;
     }
-    return dynamic_cast<EditorCanvas *>(m_notebook->GetCurrentPage());
+    const int sel = m_notebook->GetSelection();
+    if (sel == wxNOT_FOUND) {
+        return nullptr;
+    }
+    return dynamic_cast<EditorCanvas *>(PageContent(static_cast<std::size_t>(sel)));
 }
 
 void MainFrame::RefreshGitBranch() {
     m_git_branch.clear();
-    if (!m_sidebar->WorkspaceRoot().empty()) {
-        if (auto branch = uyawa::services::read_git_branch_name(m_sidebar->WorkspaceRoot());
-            branch) {
-            m_git_branch = *branch;
-        }
+    m_git_status = {};
+    if (m_sidebar == nullptr || m_sidebar->WorkspaceRoot().empty()) {
+        return;
     }
+    const auto ws_root = m_sidebar->WorkspaceRoot();
+    if (auto branch = uyawa::services::read_git_branch_name(ws_root); branch) {
+        m_git_branch = *branch;
+    }
+    if (!uyawa::services::find_git_repo_root(ws_root).has_value()) {
+        return;
+    }
+    // Query full porcelain status asynchronously so UI responsiveness stays instant.
+    auto alive = m_alive;
+    std::thread([this, alive, ws_root]() {
+        auto st = uyawa::services::read_git_repo_status(ws_root);
+        if (!alive->load()) {
+            return;
+        }
+        CallAfter([this, alive, ws_root, st = std::move(st)]() {
+            if (!alive->load() || m_sidebar == nullptr || m_sidebar->WorkspaceRoot() != ws_root) {
+                return;
+            }
+            m_git_status = st;
+            if (!st.m_branch.empty()) {
+                m_git_branch = st.m_branch;
+            }
+            if (auto *c = ActiveCanvas(); c != nullptr) {
+                UpdateStatusForCanvas(c);
+            } else {
+                SyncEmptyState();
+            }
+        });
+    }).detach();
 }
 
 std::string MainFrame::DisplayLanguageForCanvas(const EditorCanvas *canvas) const {
@@ -1449,16 +1935,49 @@ void MainFrame::UpdateStatusForCanvas(EditorCanvas *canvas) {
     snap.m_insert_spaces = settings.m_insert_spaces;
     snap.m_is_dirty = canvas->Bus().IsDirty();
     snap.m_language = DisplayLanguageForCanvas(canvas);
+    snap.m_lsp_active = false;
     if (canvas->FilePath().has_value()) {
-        if (const auto branch =
-                uyawa::services::read_git_branch_name(canvas->FilePath()->parent_path());
-            branch.has_value()) {
-            snap.m_git_branch = *branch;
-        } else {
+        if (const auto key = m_lsp_manager.ServerKeyForFile(*canvas->FilePath()); key.has_value()) {
+            const auto active_servers = m_lsp_manager.ActiveServerNames();
+            snap.m_lsp_active = std::find(active_servers.begin(), active_servers.end(), *key) !=
+                                active_servers.end();
+        }
+    }
+    if (canvas->FilePath().has_value()) {
+        const auto ws = m_sidebar != nullptr ? m_sidebar->WorkspaceRoot() : std::filesystem::path{};
+        if (!m_git_branch.empty() && !ws.empty() &&
+            canvas->FilePath()->string().starts_with(ws.string())) {
             snap.m_git_branch = m_git_branch;
+            if (m_git_status.m_is_repo) {
+                snap.m_git_status_known = true;
+                snap.m_git_added = m_git_status.m_added;
+                snap.m_git_modified = m_git_status.m_modified;
+                snap.m_git_deleted = m_git_status.m_deleted;
+                snap.m_git_ahead = m_git_status.m_ahead;
+                snap.m_git_behind = m_git_status.m_behind;
+            }
+        } else {
+            static std::unordered_map<std::string, std::string> s_branch_cache;
+            const std::string dir_key = canvas->FilePath()->parent_path().string();
+            if (const auto it = s_branch_cache.find(dir_key); it != s_branch_cache.end()) {
+                snap.m_git_branch = it->second.empty() ? m_git_branch : it->second;
+            } else {
+                const auto branch =
+                    uyawa::services::read_git_branch_name(canvas->FilePath()->parent_path());
+                s_branch_cache.emplace(dir_key, branch.value_or(std::string{}));
+                snap.m_git_branch = branch.has_value() ? *branch : m_git_branch;
+            }
         }
     } else {
         snap.m_git_branch = m_git_branch;
+        if (m_git_status.m_is_repo) {
+            snap.m_git_status_known = true;
+            snap.m_git_added = m_git_status.m_added;
+            snap.m_git_modified = m_git_status.m_modified;
+            snap.m_git_deleted = m_git_status.m_deleted;
+            snap.m_git_ahead = m_git_status.m_ahead;
+            snap.m_git_behind = m_git_status.m_behind;
+        }
     }
 
     switch (buf.Encoding()) {
@@ -1492,18 +2011,18 @@ void MainFrame::UpdateStatusForCanvas(EditorCanvas *canvas) {
     m_status_bar->UpdateStatus(std::move(snap));
     SyncTabCaption(canvas);
     RefreshTagbarForCanvas(canvas);
-    if (m_breadcrumbs != nullptr) {
+    if (auto *bc = ActiveBreadcrumbs(); bc != nullptr) {
         const std::filesystem::path ws =
             m_sidebar != nullptr ? m_sidebar->WorkspaceRoot() : std::filesystem::path{};
         if (canvas->FilePath().has_value()) {
-            m_breadcrumbs->SetActivePath(ws, *canvas->FilePath());
+            bc->SetActivePath(ws, *canvas->FilePath());
         } else {
-            const int idx = m_notebook->FindPage(canvas);
+            const int idx = FindPageForContent(canvas);
             const std::string cap =
                 idx != wxNOT_FOUND
                     ? m_notebook->GetPageText(static_cast<std::size_t>(idx)).utf8_string()
                     : "Untitled";
-            m_breadcrumbs->SetActivePath(ws, {}, cap);
+            bc->SetActivePath(ws, {}, cap);
         }
     }
 }
@@ -1512,7 +2031,7 @@ void MainFrame::SyncTabCaption(EditorCanvas *canvas) {
     if (canvas == nullptr || m_notebook == nullptr) {
         return;
     }
-    const int idx = m_notebook->FindPage(canvas);
+    const int idx = FindPageForContent(canvas);
     if (idx == wxNOT_FOUND) {
         return;
     }
@@ -1534,7 +2053,7 @@ bool MainFrame::ConfirmCloseTab(std::size_t page_index) {
     if (m_notebook == nullptr || page_index >= m_notebook->GetPageCount()) {
         return true;
     }
-    auto *canvas = dynamic_cast<EditorCanvas *>(m_notebook->GetPage(page_index));
+    auto *canvas = dynamic_cast<EditorCanvas *>(PageContent(page_index));
     if (canvas == nullptr || !canvas->Bus().IsDirty()) {
         return true;
     }
@@ -1560,7 +2079,7 @@ bool MainFrame::ConfirmCloseTab(std::size_t page_index) {
 void MainFrame::HandleExplorerPathRenamed(const std::filesystem::path &old_path,
                                           const std::filesystem::path &new_path) {
     for (std::size_t i = 0U; i < m_notebook->GetPageCount(); ++i) {
-        if (auto *canvas = dynamic_cast<EditorCanvas *>(m_notebook->GetPage(i));
+        if (auto *canvas = dynamic_cast<EditorCanvas *>(PageContent(i));
             canvas != nullptr && canvas->FilePath().has_value() &&
             *canvas->FilePath() == old_path) {
             canvas->SetFilePath(new_path);
@@ -1576,8 +2095,7 @@ void MainFrame::HandleExplorerPathRenamed(const std::filesystem::path &old_path,
 
 void MainFrame::HandleExplorerPathDeleted(const std::filesystem::path &deleted_path) {
     for (int i = static_cast<int>(m_notebook->GetPageCount()) - 1; i >= 0; --i) {
-        if (auto *canvas =
-                dynamic_cast<EditorCanvas *>(m_notebook->GetPage(static_cast<std::size_t>(i)));
+        if (auto *canvas = dynamic_cast<EditorCanvas *>(PageContent(static_cast<std::size_t>(i)));
             canvas != nullptr && canvas->FilePath().has_value() &&
             *canvas->FilePath() == deleted_path) {
             m_notebook->DeletePage(static_cast<std::size_t>(i));
@@ -1587,12 +2105,22 @@ void MainFrame::HandleExplorerPathDeleted(const std::filesystem::path &deleted_p
 
 void MainFrame::OpenNewEditorTab(const std::string &caption, uyawa::core::TextBuffer buffer,
                                  std::optional<std::filesystem::path> file_path) {
+    auto *host = new TabPageHost(m_notebook, m_theme_registry);
+    auto *host_bc = new BreadcrumbsBar(host, m_theme_registry, [this](const std::string &path_str) {
+        if (wxTheClipboard->Open()) {
+            wxTheClipboard->SetData(new wxTextDataObject(wxString::FromUTF8(path_str)));
+            wxTheClipboard->Close();
+            ShowToast("Copied path");
+        }
+    });
+    host_bc->SetUiScale(m_ui_scale);
     auto *canvas = new EditorCanvas(
-        m_notebook, m_theme_registry, std::move(buffer),
+        host, m_theme_registry, std::move(buffer),
         [this](std::uint32_t /*line*/, std::uint32_t /*col*/, std::size_t /*cursor_count*/) {
             UpdateStatusForCanvas(ActiveCanvas());
         },
         m_force_software);
+    host->Attach(host_bc, canvas);
 
     canvas->ApplyConfig(BuildCanvasConfig());
     const std::filesystem::path icon_path =
@@ -1600,17 +2128,30 @@ void MainFrame::OpenNewEditorTab(const std::string &caption, uyawa::core::TextBu
     if (file_path.has_value()) {
         canvas->SetFilePath(*file_path);
         canvas->SetLanguage(uyawa::syntax::detect_language_from_path(file_path->string()));
-        if (const auto head_text = uyawa::services::read_git_head_file_content(*file_path);
-            head_text.has_value()) {
-            canvas->SetDiffBaseText(*head_text, true);
-        } else {
-            canvas->SetDiffBaseText(canvas->Bus().Buffer().FullText(), false);
-        }
+        canvas->SetDiffBaseText(canvas->Bus().Buffer().FullText(), false);
+        // Load Git HEAD baseline asynchronously so clicking files in the sidebar is instant.
+        const std::filesystem::path target_path = *file_path;
+        auto alive = m_alive;
+        std::thread([this, alive, canvas, target_path]() {
+            if (auto head_text = uyawa::services::read_git_head_file_content(target_path);
+                head_text.has_value() && alive->load()) {
+                CallAfter([this, alive, canvas, target_path, text = std::move(*head_text)]() {
+                    if (!alive->load()) {
+                        return;
+                    }
+                    if (FindPageForContent(canvas) != wxNOT_FOUND &&
+                        canvas->FilePath().has_value() && *canvas->FilePath() == target_path) {
+                        canvas->SetDiffBaseText(text, true);
+                    }
+                });
+            }
+        }).detach();
         constexpr std::size_t kMaxLspFileBytes = 4ULL * 1024ULL * 1024ULL;
         if (canvas->Bus().Buffer().ByteLength() <= kMaxLspFileBytes) {
             m_lsp_manager.NotifyOpen(
                 *file_path, static_cast<std::int64_t>(canvas->Bus().Buffer().Version() + 1U),
                 canvas->Bus().Buffer().FullText());
+            CheckMissingLspForFile(*file_path);
         }
     } else {
         canvas->SetLanguage(uyawa::syntax::detect_language_from_path(caption));
@@ -1628,7 +2169,7 @@ void MainFrame::OpenNewEditorTab(const std::string &caption, uyawa::core::TextBu
 
     const auto tab_icon = load_pl_icon_for_path(
         icon_path, m_theme_registry.Active().m_ui.m_text_muted, wxSize(16, 16));
-    m_notebook->AddPage(canvas, wxString::FromUTF8(caption), true, tab_icon);
+    m_notebook->AddPage(host, wxString::FromUTF8(caption), true, tab_icon);
     SyncEmptyState();
     UpdateStatusForCanvas(canvas);
     canvas->SetFocus();
@@ -1641,7 +2182,7 @@ void MainFrame::OpenFileFromDisk(const std::filesystem::path &path) {
 
     // Focus existing tab if this file is already open.
     for (std::size_t i = 0; i < m_notebook->GetPageCount(); ++i) {
-        if (auto *canvas = dynamic_cast<EditorCanvas *>(m_notebook->GetPage(i));
+        if (auto *canvas = dynamic_cast<EditorCanvas *>(PageContent(i));
             canvas != nullptr && canvas->FilePath().has_value() && *canvas->FilePath() == target) {
             m_notebook->SetSelection(i);
             canvas->SetFocus();
@@ -1693,8 +2234,7 @@ void MainFrame::OpenWorkspaceFolder(const std::filesystem::path &folder_path) {
         if (!ConfirmCloseTab(static_cast<std::size_t>(i))) {
             return;
         }
-        if (auto *c =
-                dynamic_cast<EditorCanvas *>(m_notebook->GetPage(static_cast<std::size_t>(i)));
+        if (auto *c = dynamic_cast<EditorCanvas *>(PageContent(static_cast<std::size_t>(i)));
             c != nullptr && c->FilePath().has_value()) {
             m_lsp_manager.NotifyClose(*c->FilePath());
         }
@@ -1726,6 +2266,7 @@ void MainFrame::OpenWorkspaceFolder(const std::filesystem::path &folder_path) {
     }
     m_workspace_indexer.StartScan(dir);
     m_lsp_manager.SetWorkspaceRoot(dir);
+    m_warned_missing_lsps.clear();
     RefreshGitBranch();
     RecordRecentFolder(dir);
     SyncEmptyState();
@@ -1886,6 +2427,7 @@ void MainFrame::DoSaveActiveTab() {
     }
     m_lsp_manager.NotifySave(*canvas->FilePath());
     SyncLiveMarkdownPreviews(canvas);
+    RefreshGitBranch();
     UpdateStatusForCanvas(canvas);
     ShowToast("Saved " + canvas->FilePath()->filename().string());
 }
@@ -2102,6 +2644,8 @@ void MainFrame::DoCommandPaletteDialog() {
         {"Settings: Preferences... (Ctrl+,)", [this]() { DoOpenSettingsDialog(); }},
         {"Settings: Extensions & Plugins... (Ctrl+Shift+X)",
          [this]() { DoOpenExtensionsDialog(); }},
+        {"LSP: Language Servers...", [this]() { DoLanguageServersDialog(); }},
+        {"LSP: Reload / Refresh Language Servers", [this]() { DoReloadLanguageServers(); }},
         {"Help: Keyboard Shortcuts... (Ctrl+Shift+?)", [this]() { DoShowShortcuts(); }},
         {"Help: About Uyawa...", [this]() { DoShowAbout(); }},
         {"Help: Apache-2.0 License...", [this]() { DoShowLicense(); }},
@@ -2310,8 +2854,7 @@ void MainFrame::ApplySettingsToWorkspace(const uyawa::services::EditorSettings &
         m_terminal->ApplyFontConfig(m_font_path, term_px);
     }
     for (std::size_t i = 0U; i < m_notebook->GetPageCount(); ++i) {
-        if (auto *canvas = dynamic_cast<EditorCanvas *>(m_notebook->GetPage(i));
-            canvas != nullptr) {
+        if (auto *canvas = dynamic_cast<EditorCanvas *>(PageContent(i)); canvas != nullptr) {
             canvas->ApplyConfig(cfg);
         }
     }
@@ -2322,16 +2865,210 @@ void MainFrame::ApplySettingsToWorkspace(const uyawa::services::EditorSettings &
     UpdateStatusForCanvas(ActiveCanvas());
 }
 
+void MainFrame::PositionThemePicker() {
+    if (m_theme_picker == nullptr || !m_theme_picker->IsShown()) {
+        return;
+    }
+    const wxSize client = GetClientSize();
+    const wxSize pop_sz = m_theme_picker->GetSize();
+    const int status_h =
+        m_status_bar != nullptr ? m_status_bar->GetSize().GetHeight() : FromDIP(24);
+    const int px = std::max(FromDIP(8), client.GetWidth() - pop_sz.GetWidth() - FromDIP(8));
+    const int py =
+        std::max(FromDIP(8), client.GetHeight() - status_h - pop_sz.GetHeight() - FromDIP(6));
+    m_theme_picker->SetPosition(wxPoint(px, py));
+    m_theme_picker->Raise();
+}
+
+void MainFrame::DoToggleThemePicker() {
+    if (m_theme_picker == nullptr) {
+        m_theme_picker = new MdlThemePickerPopup(
+            this, m_theme_registry,
+            [this](uyawa::theme::ThemeId id, uyawa::theme::Polarity polarity) {
+                auto next = m_settings_service.Current();
+                next.m_theme_id = id;
+                next.m_polarity = polarity;
+                ApplySettingsToWorkspace(next, m_ui_prefs, true);
+            },
+            [this]() {
+                if (m_theme_picker != nullptr && m_theme_picker->IsShown()) {
+                    m_theme_picker->Hide();
+                    if (auto *c = ActiveCanvas(); c != nullptr) {
+                        c->SetFocus();
+                    }
+                }
+            });
+        m_theme_picker->Hide();
+    }
+    auto *popup = static_cast<MdlThemePickerPopup *>(m_theme_picker);
+    if (popup->IsShown()) {
+        popup->Hide();
+        return;
+    }
+    if (popup->RecentlyDismissed()) {
+        return;
+    }
+    popup->SyncHighlightToActive();
+    popup->Show();
+    PositionThemePicker();
+    popup->SetFocus();
+}
+
 void MainFrame::DoOpenSettingsDialog() {
-    show_settings_dialog(
-        this, m_theme_registry, m_settings_service.Current(), m_ui_prefs,
-        [this](const uyawa::services::EditorSettings &next, const UiEditorPreferences &next_ui) {
-            ApplySettingsToWorkspace(next, next_ui, true);
-        });
+    SettingsDialogCallbacks cbs;
+    cbs.m_on_apply = [this](const uyawa::services::EditorSettings &next,
+                            const UiEditorPreferences &next_ui) {
+        ApplySettingsToWorkspace(next, next_ui, true);
+    };
+    cbs.m_on_select_font = [this]() { DoSelectSystemFont(); };
+    cbs.m_on_open_config_file = [this]() {
+        if (!m_settings_file.empty()) {
+            (void)m_settings_service.SaveToFile(m_settings_file);
+            OpenFileFromDisk(m_settings_file);
+        }
+    };
+    cbs.m_on_toast = [this](std::string msg) { ShowToast(std::move(msg)); };
+    show_settings_dialog(this, m_theme_registry, m_settings_service.Current(), m_ui_prefs,
+                         m_settings_file, std::move(cbs));
 }
 
 void MainFrame::DoOpenExtensionsDialog() {
-    show_extensions_dialog(this, m_theme_registry, m_plugin_host, m_plugins_dir);
+    ExtensionsDialogCallbacks cbs;
+    cbs.m_on_toggle_disabled = [this](std::string_view plugin_id, bool disabled) {
+        auto next = m_settings_service.Current();
+        auto &vec = next.m_disabled_plugins;
+        const std::string pid(plugin_id);
+        vec.erase(std::remove(vec.begin(), vec.end(), pid), vec.end());
+        if (disabled) {
+            vec.push_back(pid);
+        }
+        m_settings_service.Update(next);
+        if (!m_settings_file.empty()) {
+            (void)m_settings_service.SaveToFile(m_settings_file);
+        }
+    };
+    cbs.m_on_toast = [this](std::string msg) { ShowToast(std::move(msg)); };
+    show_extensions_dialog(this, m_theme_registry, m_plugin_host, m_plugins_dir,
+                           m_bundled_plugins_dir, m_settings_service.Current().m_disabled_plugins,
+                           m_safe_mode, std::move(cbs));
+}
+
+void MainFrame::CheckMissingLspForFile(const std::filesystem::path &path) {
+    const auto missing = m_lsp_manager.MissingServerForFile(path);
+    if (!missing.has_value()) {
+        return;
+    }
+    if (m_warned_missing_lsps.contains(missing->m_server_key)) {
+        return;
+    }
+    m_warned_missing_lsps.insert(missing->m_server_key);
+    if (auto *bc = ActiveBreadcrumbs(); bc != nullptr) {
+        const std::string server_key = missing->m_server_key;
+        bc->ShowToast("Missing LSP: " + missing->m_binary_name + " (" + missing->m_language_name +
+                          ") — Click to configure",
+                      6000, [this, server_key]() { DoLanguageServersDialog(server_key); });
+    }
+}
+
+void MainFrame::DoReloadLanguageServers() {
+    m_lsp_manager.ShutdownAll();
+    m_warned_missing_lsps.clear();
+    if (m_sidebar != nullptr && !m_sidebar->WorkspaceRoot().empty()) {
+        m_lsp_manager.SetWorkspaceRoot(m_sidebar->WorkspaceRoot());
+    }
+    constexpr std::size_t kMaxLspFileBytes = 4ULL * 1024ULL * 1024ULL;
+    for (std::size_t i = 0U; i < m_notebook->GetPageCount(); ++i) {
+        if (auto *canvas = dynamic_cast<EditorCanvas *>(PageContent(i));
+            canvas != nullptr && canvas->FilePath().has_value() &&
+            canvas->Bus().Buffer().ByteLength() <= kMaxLspFileBytes) {
+            canvas->SetLspDiagnostics({});
+            m_lsp_manager.NotifyOpen(
+                *canvas->FilePath(),
+                static_cast<std::int64_t>(canvas->Bus().Buffer().Version() + 1U),
+                canvas->Bus().Buffer().FullText());
+        }
+    }
+    const auto active = m_lsp_manager.ActiveServerNames();
+    if (auto *cur = ActiveCanvas(); cur != nullptr && cur->FilePath().has_value()) {
+        if (const auto missing = m_lsp_manager.MissingServerForFile(*cur->FilePath());
+            missing.has_value()) {
+            CheckMissingLspForFile(*cur->FilePath());
+            return;
+        }
+    }
+    if (active.empty()) {
+        ShowToast("Language servers refreshed (no active server for open tabs)");
+    } else {
+        ShowToast("Reloaded " + std::to_string(active.size()) + " language server(s)");
+    }
+}
+
+void MainFrame::DoLanguageServersDialog(std::string_view initial_server_key) {
+    std::string init_key(initial_server_key);
+    if (init_key.empty()) {
+        if (auto *cur = ActiveCanvas(); cur != nullptr && cur->FilePath().has_value()) {
+            if (const auto k = m_lsp_manager.ServerKeyForFile(*cur->FilePath()); k.has_value()) {
+                init_key = *k;
+            }
+        }
+    }
+
+    LanguageServerDialogCallbacks cbs;
+    cbs.m_on_reopen_docs_for_server = [this](std::string_view server_key) {
+        constexpr std::size_t kMaxLspFileBytes = 4ULL * 1024ULL * 1024ULL;
+        for (std::size_t i = 0U; i < m_notebook->GetPageCount(); ++i) {
+            if (auto *canvas = dynamic_cast<EditorCanvas *>(PageContent(i));
+                canvas != nullptr && canvas->FilePath().has_value() &&
+                canvas->Bus().Buffer().ByteLength() <= kMaxLspFileBytes) {
+                if (const auto fk = m_lsp_manager.ServerKeyForFile(*canvas->FilePath());
+                    fk.has_value() && *fk == server_key) {
+                    canvas->SetLspDiagnostics({});
+                    m_lsp_manager.NotifyOpen(
+                        *canvas->FilePath(),
+                        static_cast<std::int64_t>(canvas->Bus().Buffer().Version() + 1U),
+                        canvas->Bus().Buffer().FullText());
+                }
+            }
+        }
+    };
+    cbs.m_on_run_in_terminal = [this](std::string_view command) {
+        auto &pane = m_aui_manager.GetPane("terminal");
+        if (pane.IsOk() && m_terminal != nullptr) {
+            pane.Show(true);
+            m_aui_manager.Update();
+            m_terminal->EnsureStarted(m_sidebar->WorkspaceRoot());
+            m_terminal->RunCommand(command, m_sidebar->WorkspaceRoot());
+            m_terminal->FocusTerminal();
+        }
+    };
+    cbs.m_on_custom_path = [this](std::string_view server_key, std::string custom_path) {
+        auto next = m_settings_service.Current();
+        if (custom_path.empty()) {
+            next.m_lsp_custom_paths.erase(std::string(server_key));
+        } else {
+            next.m_lsp_custom_paths[std::string(server_key)] = std::move(custom_path);
+        }
+        m_settings_service.Update(next);
+        if (!m_settings_file.empty()) {
+            (void)m_settings_service.SaveToFile(m_settings_file);
+        }
+    };
+    cbs.m_on_toggle_disabled = [this](std::string_view server_key, bool disabled) {
+        auto next = m_settings_service.Current();
+        auto &vec = next.m_lsp_disabled_servers;
+        const std::string key(server_key);
+        vec.erase(std::remove(vec.begin(), vec.end(), key), vec.end());
+        if (disabled) {
+            vec.push_back(key);
+        }
+        m_settings_service.Update(next);
+        if (!m_settings_file.empty()) {
+            (void)m_settings_service.SaveToFile(m_settings_file);
+        }
+    };
+    cbs.m_on_toast = [this](std::string msg) { ShowToast(std::move(msg)); };
+
+    show_language_servers_dialog(this, m_theme_registry, m_lsp_manager, init_key, std::move(cbs));
 }
 
 void MainFrame::DoSelectSystemFont() {
@@ -2349,7 +3086,7 @@ void MainFrame::DoSelectSystemFont() {
                 m_terminal->ApplyFontConfig(m_font_path, term_px);
             }
             for (std::size_t i = 0U; i < m_notebook->GetPageCount(); ++i) {
-                if (auto *canvas = dynamic_cast<EditorCanvas *>(m_notebook->GetPage(i));
+                if (auto *canvas = dynamic_cast<EditorCanvas *>(PageContent(i));
                     canvas != nullptr) {
                     canvas->ApplyConfig(cfg);
                 }
@@ -2591,8 +3328,8 @@ void MainFrame::DoShowShortcuts() {
 }
 
 void MainFrame::ShowToast(std::string message) {
-    if (m_breadcrumbs != nullptr) {
-        m_breadcrumbs->ShowToast(std::move(message));
+    if (auto *bc = ActiveBreadcrumbs(); bc != nullptr) {
+        bc->ShowToast(std::move(message));
     }
 }
 
@@ -2613,9 +3350,10 @@ void MainFrame::SyncEmptyState() {
         }
     }
     if (bc_pane.IsOk()) {
-        const bool show_bc = (!is_empty || m_has_workspace);
-        if (bc_pane.IsShown() != show_bc) {
-            bc_pane.Show(show_bc);
+        // When tabs are open, breadcrumbs live inside each tab directly below the tab strip.
+        const bool show_top_bc = (is_empty && m_has_workspace);
+        if (bc_pane.IsShown() != show_top_bc) {
+            bc_pane.Show(show_top_bc);
             changed = true;
         }
     }
@@ -2623,6 +3361,14 @@ void MainFrame::SyncEmptyState() {
         StatusSnapshot empty_snap;
         empty_snap.m_has_active_file = false;
         empty_snap.m_git_branch = m_has_workspace ? m_git_branch : std::string{};
+        if (m_has_workspace && m_git_status.m_is_repo) {
+            empty_snap.m_git_status_known = true;
+            empty_snap.m_git_added = m_git_status.m_added;
+            empty_snap.m_git_modified = m_git_status.m_modified;
+            empty_snap.m_git_deleted = m_git_status.m_deleted;
+            empty_snap.m_git_ahead = m_git_status.m_ahead;
+            empty_snap.m_git_behind = m_git_status.m_behind;
+        }
         empty_snap.m_renderer_badge =
             std::string(uyawa::render::backend_kind_name(m_gpu_decision.m_kind));
         m_status_bar->UpdateStatus(std::move(empty_snap));
@@ -2702,7 +3448,7 @@ void MainFrame::ShowTabContextMenu(std::size_t tab_index) {
     menu.Append(ID_TAB_CLOSE, "&Close Tab");
     menu.Append(ID_TAB_CLOSE_OTHERS, "Close &Other Tabs");
     menu.Append(ID_TAB_CLOSE_ALL, "Close &All Tabs");
-    auto *canvas = dynamic_cast<EditorCanvas *>(m_notebook->GetPage(tab_index));
+    auto *canvas = dynamic_cast<EditorCanvas *>(PageContent(tab_index));
     if (canvas != nullptr && canvas->FilePath().has_value()) {
         menu.AppendSeparator();
         menu.Append(ID_TAB_COPY_PATH, "Copy File &Path");
@@ -2726,8 +3472,8 @@ void MainFrame::ShowTabContextMenu(std::size_t tab_index) {
                     continue;
                 }
                 if (ConfirmCloseTab(static_cast<std::size_t>(i))) {
-                    if (auto *c = dynamic_cast<EditorCanvas *>(
-                            m_notebook->GetPage(static_cast<std::size_t>(i)));
+                    if (auto *c =
+                            dynamic_cast<EditorCanvas *>(PageContent(static_cast<std::size_t>(i)));
                         c != nullptr && c->FilePath().has_value()) {
                         m_lsp_manager.NotifyClose(*c->FilePath());
                     }
@@ -2739,8 +3485,8 @@ void MainFrame::ShowTabContextMenu(std::size_t tab_index) {
         case ID_TAB_CLOSE_ALL:
             for (int i = static_cast<int>(m_notebook->GetPageCount()) - 1; i >= 0; --i) {
                 if (ConfirmCloseTab(static_cast<std::size_t>(i))) {
-                    if (auto *c = dynamic_cast<EditorCanvas *>(
-                            m_notebook->GetPage(static_cast<std::size_t>(i)));
+                    if (auto *c =
+                            dynamic_cast<EditorCanvas *>(PageContent(static_cast<std::size_t>(i)));
                         c != nullptr && c->FilePath().has_value()) {
                         m_lsp_manager.NotifyClose(*c->FilePath());
                     }
@@ -2852,7 +3598,7 @@ void MainFrame::HandleLspDiagnosticsPublished(const std::string &uri) {
     }
     const auto target_path = uyawa::lsp::uri_to_file_path(uri);
     for (std::size_t i = 0U; i < m_notebook->GetPageCount(); ++i) {
-        if (auto *canvas = dynamic_cast<EditorCanvas *>(m_notebook->GetPage(i));
+        if (auto *canvas = dynamic_cast<EditorCanvas *>(PageContent(i));
             canvas != nullptr && canvas->FilePath().has_value()) {
             if (uyawa::lsp::file_path_to_uri(*canvas->FilePath()) == uri ||
                 *canvas->FilePath() == target_path) {
@@ -3041,7 +3787,7 @@ void MainFrame::SaveCurrentSession() {
     sess.m_recent_files = m_recent_files;
 
     for (std::size_t i = 0U; i < m_notebook->GetPageCount(); ++i) {
-        if (auto *c = dynamic_cast<EditorCanvas *>(m_notebook->GetPage(i));
+        if (auto *c = dynamic_cast<EditorCanvas *>(PageContent(i));
             c != nullptr && c->FilePath().has_value()) {
             const auto pt = c->PrimaryCaretUtf16Point();
             sess.m_open_tabs.push_back(uyawa::services::SessionTabState{
@@ -3178,8 +3924,11 @@ void MainFrame::ApplyThemeToWorkspace() {
         static GtkCssProvider *s_chrome_css = nullptr;
         if (s_chrome_css == nullptr) {
             s_chrome_css = gtk_css_provider_new();
+            // Use priority above GTK_STYLE_PROVIDER_PRIORITY_USER so Uyawa's active Tulivu
+            // dark/light palette overrides static desktop stylesheets (e.g. KDE kde-gtk-config
+            // gtk.css).
             gtk_style_context_add_provider_for_screen(screen, GTK_STYLE_PROVIDER(s_chrome_css),
-                                                      GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+                                                      GTK_STYLE_PROVIDER_PRIORITY_USER + 1);
         }
         const std::string surf = std::format("#{:06X}", ui.m_surface & 0xFFFFFFU);
         const std::string elev = std::format("#{:06X}", ui.m_surface_elev & 0xFFFFFFU);
@@ -3188,24 +3937,36 @@ void MainFrame::ApplyThemeToWorkspace() {
         const std::string accent = std::format("#{:06X}", ui.m_accent & 0xFFFFFFU);
         const std::string border = std::format("#{:06X}", ui.m_border & 0xFFFFFFU);
         const std::string css = std::format(
-            "menubar, .menubar {{ background-color: {0}; color: {2}; border-bottom: 1px solid {5}; "
-            "padding: 1px 4px; font-family: Inter, 'Segoe UI', Roboto, sans-serif; "
-            "font-size: 9.2pt; }}\n"
-            "menubar > menuitem {{ background-color: transparent; color: {2}; padding: 3px 8px; "
-            "border-radius: 4px; }}\n"
+            "menubar, .menubar, menubar:backdrop, .menubar:backdrop {{ background-color: {0}; "
+            "background-image: none; color: {2}; border-bottom: 1px solid {5}; padding: 1px 4px; "
+            "font-family: Inter, 'Segoe UI', Roboto, sans-serif; font-size: 9.2pt; }}\n"
+            "menubar > menuitem, menubar > menuitem:backdrop {{ background-color: transparent; "
+            "background-image: none; color: {2}; padding: 3px 8px; border-radius: 4px; }}\n"
+            "menubar > menuitem > label, menubar > menuitem:backdrop > label, menubar label, "
+            "menubar:backdrop label {{ color: {2}; }}\n"
             "menubar > menuitem:hover, menubar > menuitem:selected {{ background-color: {1}; "
+            "background-image: none; color: {4}; }}\n"
+            "menubar > menuitem:hover > label, menubar > menuitem:selected > label {{ "
             "color: {4}; }}\n"
-            "menu, .menu, popover {{ background-color: {0}; color: {2}; border: 1px solid {5}; "
-            "border-radius: 6px; padding: 4px; font-family: Inter, 'Segoe UI', Roboto, sans-serif; "
-            "font-size: 9.2pt; }}\n"
-            "menu > menuitem {{ background-color: transparent; color: {2}; padding: 5px 12px; "
-            "border-radius: 4px; }}\n"
-            "menu > menuitem:hover {{ background-color: {1}; color: {4}; }}\n"
-            "menu > menuitem:disabled {{ color: {3}; }}\n"
+            "menu, .menu, popover {{ background-color: {0}; background-image: none; color: {2}; "
+            "border: 1px solid {5}; border-radius: 6px; padding: 4px; "
+            "font-family: Inter, 'Segoe UI', Roboto, sans-serif; font-size: 9.2pt; }}\n"
+            "menu > menuitem {{ background-color: transparent; background-image: none; "
+            "color: {2}; padding: 5px 12px; border-radius: 4px; }}\n"
+            "menu > menuitem > label, menu label, menu accel {{ color: {2}; }}\n"
+            "menu > menuitem:hover {{ background-color: {1}; background-image: none; "
+            "color: {4}; }}\n"
+            "menu > menuitem:hover > label, menu > menuitem:hover accel {{ color: {4}; }}\n"
+            "menu > menuitem:disabled, menu > menuitem:disabled > label {{ color: {3}; }}\n"
             "menu separator {{ background-color: {5}; margin: 4px 8px; min-height: 1px; }}\n"
-            "entry {{ background-color: {6}; color: {2}; border: 1px solid {5}; "
-            "border-radius: 5px; padding: 4px 8px; caret-color: {4}; }}\n"
-            "entry:focus {{ border-color: {4}; box-shadow: none; }}\n",
+            "entry {{ background-color: {6}; background-image: none; color: {2}; "
+            "border: 1px solid {5}; border-radius: 5px; padding: 4px 8px; caret-color: {4}; }}\n"
+            "entry placeholder {{ color: {3}; }}\n"
+            "entry:focus {{ border-color: {4}; box-shadow: none; }}\n"
+            "combobox button, combobox box, combobox cellview {{ background-color: {1}; "
+            "background-image: none; color: {2}; border-color: {5}; }}\n"
+            "spinbutton, spinbutton entry, spinbutton button {{ background-color: {6}; "
+            "background-image: none; color: {2}; border-color: {5}; }}\n",
             surf, elev, fg, muted, accent, border, std::format("#{:06X}", ui.m_canvas & 0xFFFFFFU));
         gtk_css_provider_load_from_data(s_chrome_css, css.c_str(), static_cast<gssize>(css.size()),
                                         nullptr);
@@ -3234,9 +3995,17 @@ void MainFrame::ApplyThemeToWorkspace() {
         m_debug_panel->ApplyTheme();
     }
     m_status_bar->ApplyTheme();
+    if (m_theme_picker != nullptr && m_theme_picker->IsShown()) {
+        m_theme_picker->Refresh(false);
+        m_theme_picker->Raise();
+    }
 
     for (std::size_t i = 0U; i < m_notebook->GetPageCount(); ++i) {
-        wxWindow *page = m_notebook->GetPage(i);
+        wxWindow *raw_page = m_notebook->GetPage(i);
+        if (auto *host = dynamic_cast<TabPageHost *>(raw_page); host != nullptr) {
+            host->ApplyTheme();
+        }
+        wxWindow *page = PageContent(i);
         if (auto *canvas = dynamic_cast<EditorCanvas *>(page); canvas != nullptr) {
             canvas->ApplyTheme();
         } else if (auto *img = dynamic_cast<ImageCanvas *>(page); img != nullptr) {

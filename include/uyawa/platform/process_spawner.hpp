@@ -35,6 +35,8 @@ struct ProcessConfig {
     std::string m_executable;
     std::vector<std::string> m_args;
     std::filesystem::path m_working_dir;
+    bool m_suppress_stderr{false};
+    bool m_capture_stderr{false};
 };
 
 /// @brief Owns a running child process with redirected stdin/stdout pipes (zero console flash).
@@ -54,10 +56,13 @@ class ChildProcess {
     [[nodiscard]] auto WriteStdin(std::string_view bytes) -> std::expected<void, ProcessError>;
     [[nodiscard]] auto ReadStdout(std::span<char> buffer)
         -> std::expected<std::size_t, ProcessError>;
+    [[nodiscard]] auto ReadStderr(std::span<char> buffer)
+        -> std::expected<std::size_t, ProcessError>;
 
     void CloseStdin() noexcept;
     void Terminate() noexcept;
     [[nodiscard]] bool IsRunning() const noexcept;
+    [[nodiscard]] std::uint64_t ProcessId() const noexcept;
 
    private:
     struct Impl;

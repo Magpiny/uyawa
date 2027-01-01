@@ -60,6 +60,13 @@ struct PluginLogEntry {
     std::string m_message;
 };
 
+struct FailedPluginLoad {
+    std::string m_id;
+    std::string m_display_name;
+    std::filesystem::path m_entry_path;
+    std::string m_reason;
+};
+
 /// @brief Capability-enforced plugin host supporting C99 native ABI & declarative extensions.
 class PluginHost {
    public:
@@ -99,6 +106,10 @@ class PluginHost {
         return m_commands;
     }
     [[nodiscard]] const std::vector<PluginLogEntry> &Logs() const noexcept { return m_logs; }
+    [[nodiscard]] const std::vector<FailedPluginLoad> &FailedLoads() const noexcept {
+        return m_failed_loads;
+    }
+    void ClearFailedLoad(const std::filesystem::path &entry_path);
 
    private:
     struct LoadedNativeHandle {
@@ -115,6 +126,7 @@ class PluginHost {
     std::vector<LoadedNativeHandle> m_native_handles;
     std::vector<PluginCommand> m_commands;
     std::vector<PluginLogEntry> m_logs;
+    std::vector<FailedPluginLoad> m_failed_loads;
     std::string m_loading_plugin_id;
 
     static thread_local PluginHost *s_active_host;

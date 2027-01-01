@@ -48,12 +48,32 @@ LspClient::~LspClient() {
 auto LspClient::Start(const uyawa::platform::ProcessConfig &server_config,
                       const std::filesystem::path &workspace_root)
     -> std::expected<void, LspError> {
-    auto spawned = uyawa::platform::ChildProcess::Spawn(server_config);
+    m_shutting_down.store(false);
+    m_failed.store(false);
+    {
+        std::lock_guard lock(m_meta_mutex);
+        m_last_error.clear();
+        m_server_version.clear();
+    }
+
+    uyawa::platform::ProcessConfig cfg = server_config;
+    cfg.m_capture_stderr = true;
+
+    AppendLog("[uyawa] Starting " + cfg.m_executable);
+    auto spawned = uyawa::platform::ChildProcess::Spawn(cfg);
     if (!spawned) {
+        m_failed.store(true);
+        {
+            std::lock_guard lock(m_meta_mutex);
+            m_last_error = "Failed to spawn process: " + cfg.m_executable;
+        }
+        AppendLog("[uyawa] " + LastError());
         return std::unexpected(LspError::PROCESS_SPAWN_FAILED);
     }
     m_process = std::move(*spawned);
+    AppendLog("[uyawa] Spawned PID " + std::to_string(m_process.ProcessId()));
     m_reader_thread = std::jthread([this](std::stop_token stop) { ReaderLoop(stop); });
+    m_stderr_thread = std::jthread([this](std::stop_token stop) { StderrLoop(stop); });
 
     JsonObject params;
     params.emplace("processId", JsonValue(nullptr));
@@ -69,7 +89,19 @@ auto LspClient::Start(const uyawa::platform::ProcessConfig &server_config,
     caps.emplace("textDocument", JsonValue(std::move(text_doc_caps)));
     params.emplace("capabilities", JsonValue(std::move(caps)));
 
-    (void)SendRequest("initialize", JsonValue(std::move(params)), [this](const JsonValue &) {
+    (void)SendRequest("initialize", JsonValue(std::move(params)), [this](const JsonValue &res) {
+        if (const auto *si = res.Find("serverInfo"); si != nullptr) {
+            const std::string_view ver = si->GetString("version");
+            const std::string_view name = si->GetString("name");
+            std::lock_guard lock(m_meta_mutex);
+            if (!ver.empty()) {
+                m_server_version = std::string(ver);
+            }
+            if (!name.empty()) {
+                m_log_lines.push_back("[uyawa] Initialized " + std::string(name) +
+                                      (ver.empty() ? "" : (" " + std::string(ver))));
+            }
+        }
         m_initialized.store(true);
         SendNotification("initialized", JsonValue(JsonObject{}));
         if (m_on_initialized) {
@@ -80,6 +112,7 @@ auto LspClient::Start(const uyawa::platform::ProcessConfig &server_config,
 }
 
 void LspClient::Shutdown() {
+    m_shutting_down.store(true);
     if (m_process.IsRunning()) {
         SendNotification("exit", JsonValue(nullptr));
         m_process.CloseStdin();
@@ -89,7 +122,35 @@ void LspClient::Shutdown() {
         m_reader_thread.request_stop();
         m_reader_thread.join();
     }
+    if (m_stderr_thread.joinable()) {
+        m_stderr_thread.request_stop();
+        m_stderr_thread.join();
+    }
     m_initialized.store(false);
+}
+
+std::string LspClient::ServerVersion() const {
+    std::lock_guard lock(m_meta_mutex);
+    return m_server_version;
+}
+
+std::string LspClient::LastError() const {
+    std::lock_guard lock(m_meta_mutex);
+    return m_last_error;
+}
+
+std::vector<std::string> LspClient::RecentLogs() const {
+    std::lock_guard lock(m_meta_mutex);
+    return {m_log_lines.begin(), m_log_lines.end()};
+}
+
+void LspClient::AppendLog(std::string line) {
+    constexpr std::size_t kMaxLogLines = 250U;
+    std::lock_guard lock(m_meta_mutex);
+    if (m_log_lines.size() >= kMaxLogLines) {
+        m_log_lines.pop_front();
+    }
+    m_log_lines.push_back(std::move(line));
 }
 
 std::int64_t LspClient::SendRequest(std::string_view method, JsonValue params,
@@ -412,10 +473,22 @@ void LspClient::ReaderLoop(std::stop_token stop) {
     while (!stop.stop_requested()) {
         const auto read_res = m_process.ReadStdout(buf);
         if (!read_res) {
+            if (!m_shutting_down.load()) {
+                m_failed.store(true);
+                std::lock_guard lock(m_meta_mutex);
+                if (m_last_error.empty()) {
+                    m_last_error = "Language server exited unexpectedly (stdout EOF).";
+                }
+            }
             break;
         }
         auto frames = framer.Feed(std::string_view(buf.data(), *read_res));
         if (!frames) {
+            if (!m_shutting_down.load()) {
+                m_failed.store(true);
+                std::lock_guard lock(m_meta_mutex);
+                m_last_error = "Malformed JSON-RPC frame from language server.";
+            }
             break;
         }
         for (const auto &payload : *frames) {
@@ -423,6 +496,47 @@ void LspClient::ReaderLoop(std::stop_token stop) {
                 HandleMessage(*parsed);
             }
         }
+    }
+}
+
+void LspClient::StderrLoop(std::stop_token stop) {
+    std::array<char, 4096> buf{};
+    std::string pending;
+    while (!stop.stop_requested()) {
+        const auto got = m_process.ReadStderr(buf);
+        if (!got || *got == 0U) {
+            break;
+        }
+        pending.append(buf.data(), *got);
+        std::size_t pos = 0U;
+        while (true) {
+            const std::size_t nl = pending.find('\n', pos);
+            if (nl == std::string::npos) {
+                break;
+            }
+            std::string line = pending.substr(pos, nl - pos);
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            if (!line.empty()) {
+                AppendLog(line);
+                if (!m_shutting_down.load()) {
+                    std::lock_guard lock(m_meta_mutex);
+                    m_last_error = line;
+                }
+            }
+            pos = nl + 1U;
+        }
+        if (pos > 0U) {
+            pending.erase(0U, pos);
+        }
+        if (pending.size() > 8192U) {
+            AppendLog(pending);
+            pending.clear();
+        }
+    }
+    if (!pending.empty()) {
+        AppendLog(pending);
     }
 }
 

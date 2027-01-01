@@ -76,7 +76,7 @@ UYAWA_PLUGIN_EXPORT int uyawa_plugin_init(const UyawaHostApi *host,
     out_desc->capabilities = UYAWA_CAP_REGISTER_COMMAND;
     out_desc->plugin_id = "dev.magpiny.uyawa.uuid_timestamp";
     out_desc->display_name = "UUID v4 & ISO-8601 Timestamp";
-    out_desc->semver = "1.0.0";
+    out_desc->semver = "1.0.5";
 
     if (host->register_command != NULL) {
         (void)host->register_command("util.generate_uuid_v4", NULL, on_generate_uuid);

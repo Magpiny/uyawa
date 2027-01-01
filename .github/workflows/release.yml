@@ -42,16 +42,16 @@ jobs:
         run: |
           pacman -Syu --noconfirm cmake ninja gcc pkgconf git \
             wxwidgets-gtk3 gtk3 webkit2gtk-4.1 freetype2 harfbuzz tree-sitter libglvnd
-      - name: Build uyawa-${{ needs.version.outputs.version }}-linux-x86_64.pkg.tar.zst
+      - name: Build uyawa-${{ needs.version.outputs.version }}-linux-x86_64.pkg.tar.xz
         run: |
           useradd -m builder
           mkdir -p /tmp/pkgbuild
           sed "s/^pkgver=.*/pkgver=${UYAWA_VERSION}/" packaging/linux/arch/PKGBUILD > /tmp/pkgbuild/PKGBUILD
           tar czf "/tmp/pkgbuild/uyawa-${UYAWA_VERSION}.tar.gz" --transform "s,^\.,uyawa-${UYAWA_VERSION}," --exclude='.git' --exclude='build' .
           chown -R builder:builder /tmp/pkgbuild
-          su - builder -c "cd /tmp/pkgbuild && makepkg -f --noconfirm"
+          su - builder -c "cd /tmp/pkgbuild && PKGEXT='.pkg.tar.xz' XZ_OPT='-9e -T0' makepkg -f --noconfirm"
           mkdir -p dist
-          cp "/tmp/pkgbuild/uyawa-${UYAWA_VERSION}-"*.pkg.tar.zst "dist/uyawa-${UYAWA_VERSION}-linux-x86_64.pkg.tar.zst"
+          cp "/tmp/pkgbuild/uyawa-${UYAWA_VERSION}-"*.pkg.tar.xz "dist/uyawa-${UYAWA_VERSION}-linux-x86_64.pkg.tar.xz"
           cp /tmp/pkgbuild/PKGBUILD dist/PKGBUILD
       - uses: actions/upload-artifact@v4
         with:
@@ -86,7 +86,7 @@ jobs:
           chmod +x /tmp/appimagetool
           APPIMAGE_EXTRACT_AND_RUN=1 PATH="/tmp:${PATH}" \
             bash packaging/linux/appimage/build_appimage.sh build/linux-x64-release "dist/uyawa-${UYAWA_VERSION}-linux-x86_64.AppImage"
-          tar czf "dist/uyawa-${UYAWA_VERSION}-linux-x86_64.tar.gz" -C build/linux-x64-release uyawa plugins
+          XZ_OPT="-9e -T0" tar cJf "dist/uyawa-${UYAWA_VERSION}-linux-x86_64.tar.xz" -C build/linux-x64-release uyawa plugins
       - uses: actions/upload-artifact@v4
         with:
           name: linux-appimage
@@ -138,7 +138,7 @@ jobs:
           $base = "uyawa-$ver-windows-${{ matrix.arch }}"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
 
-          # 1. Portable ZIP bundle (uyawa.exe + assets + po + plugins + LICENSE)
+          # 1. Portable LZMA2 (.7z) bundle (uyawa.exe + assets + po + plugins + LICENSE)
           $stage = "build/stage-${{ matrix.arch }}"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "build/win-${{ matrix.arch }}/Release/uyawa.exe" "$stage/uyawa.exe"
@@ -148,7 +148,8 @@ jobs:
             Copy-Item -Recurse "build/win-${{ matrix.arch }}/plugins" "$stage/plugins"
           }
           Copy-Item LICENSE "$stage/LICENSE"
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/$base-portable.zip" -CompressionLevel Optimal -Force
+          7z a -t7z -m0=lzma2 -mx=9 -ms=on "dist/$base-portable.7z" "$stage/*"
+          if ($LASTEXITCODE -ne 0) { throw "7z LZMA2 compression failed with exit code $LASTEXITCODE" }
 
           # 2. NSIS (.exe) & WiX (.msi) interactive Windows installers via CPack
           $nsisDir = @("${env:ProgramFiles(x86)}\NSIS", "${env:ProgramFiles}\NSIS") |

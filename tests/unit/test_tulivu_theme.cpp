@@ -35,9 +35,16 @@ TEST_CASE("All 10 built-in MDL/Tulivu themes satisfy WCAG 2.2 AA and APCA Lc >= 
             const double apca_canvas =
                 uyawa::theme::apca_contrast_abs_lc(v.m_ui.m_text_primary, v.m_ui.m_canvas);
 
+            const double wcag_comment =
+                uyawa::theme::wcag_contrast_ratio(v.m_syntax.m_comment, v.m_ui.m_canvas);
+            const double wcag_muted =
+                uyawa::theme::wcag_contrast_ratio(v.m_ui.m_text_muted, v.m_ui.m_canvas);
+
             CHECK(wcag_canvas >= 4.5);
             CHECK(wcag_surface >= 4.5);
             CHECK(apca_canvas >= 75.0);
+            CHECK(wcag_comment >= 4.5);
+            CHECK(wcag_muted >= 4.5);
         }
     }
 }

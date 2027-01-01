@@ -20,9 +20,9 @@
 namespace uyawa::ui {
 
 MdlAuiDockArt::MdlAuiDockArt(const uyawa::theme::ThemeRegistry &registry) : m_registry(&registry) {
-    SetMetric(wxAUI_DOCKART_SASH_SIZE, 4);
+    SetMetric(wxAUI_DOCKART_SASH_SIZE, 2);
     SetMetric(wxAUI_DOCKART_CAPTION_SIZE, 28);
-    SetMetric(wxAUI_DOCKART_PANE_BORDER_SIZE, 1);
+    SetMetric(wxAUI_DOCKART_PANE_BORDER_SIZE, 0);
     SetMetric(wxAUI_DOCKART_GRADIENT_TYPE, wxAUI_GRADIENT_NONE);
     SyncFromTheme();
 }
@@ -68,13 +68,6 @@ void MdlAuiDockArt::DrawBorder(wxDC &dc, wxWindow * /*window*/, const wxRect &re
     dc.SetBrush(*wxTRANSPARENT_BRUSH);
     dc.SetPen(wxPen(to_wx_colour(theme.m_ui.m_border), 1));
     dc.DrawRectangle(rect);
-
-    // MDL §3.4 Dark-Mode Specular Rim: subtle top-edge studio highlight.
-    if (theme.m_polarity == uyawa::theme::Polarity::DARK) {
-        dc.SetPen(wxPen(
-            to_wx_colour(theme.m_ui.m_text_primary, uyawa::theme::alpha::SPECULAR_TOP_RIM), 1));
-        dc.DrawLine(rect.GetLeft() + 1, rect.GetTop() + 1, rect.GetRight() - 1, rect.GetTop() + 1);
-    }
 }
 
 void MdlAuiDockArt::DrawCaption(wxDC &dc, wxWindow *window, const wxString &text,

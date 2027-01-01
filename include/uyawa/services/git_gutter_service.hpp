@@ -65,6 +65,27 @@ struct SplitDiffRow {
 [[nodiscard]] std::optional<std::string> read_git_branch_name(
     const std::filesystem::path &workspace_root);
 
+/// @brief Live working-tree & branch summary for a Git repository (shown on StatusBar).
+struct GitRepoStatus {
+    bool m_is_repo{false};
+    std::string m_branch;
+    std::uint32_t m_added{0};     // staged new + untracked files
+    std::uint32_t m_modified{0};  // staged or unstaged modified / renamed / typechanged
+    std::uint32_t m_deleted{0};   // staged or unstaged deleted
+    std::uint32_t m_ahead{0};     // commits ahead of upstream
+    std::uint32_t m_behind{0};    // commits behind upstream
+
+    [[nodiscard]] bool IsClean() const noexcept {
+        return m_added == 0U && m_modified == 0U && m_deleted == 0U;
+    }
+};
+
+/// @brief Pure parser for `git status --porcelain=v1 --branch` output.
+[[nodiscard]] GitRepoStatus parse_git_status_porcelain(std::string_view porcelain_output);
+
+/// @brief Queries live Git repo status asynchronously-friendly via `git status --porcelain=v1 -b`.
+[[nodiscard]] GitRepoStatus read_git_repo_status(const std::filesystem::path &workspace_root);
+
 /// @brief Inline Git blame metadata for a single source line (Zed / VS Code style).
 struct GitBlameInfo {
     std::string m_commit_short;

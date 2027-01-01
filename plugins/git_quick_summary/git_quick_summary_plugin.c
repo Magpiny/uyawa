@@ -78,7 +78,7 @@ UYAWA_PLUGIN_EXPORT int uyawa_plugin_init(const UyawaHostApi *host,
     out_desc->capabilities = UYAWA_CAP_REGISTER_COMMAND | UYAWA_CAP_STATUS_WIDGET;
     out_desc->plugin_id = "dev.magpiny.uyawa.git_quick_summary";
     out_desc->display_name = "Git Quick Summary";
-    out_desc->semver = "1.0.0";
+    out_desc->semver = "1.0.5";
 
     if (host->register_command != NULL) {
         (void)host->register_command("git_summary.status", NULL, on_git_summary);

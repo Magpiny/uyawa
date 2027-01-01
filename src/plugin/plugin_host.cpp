@@ -196,6 +196,22 @@ std::vector<PluginManifest> PluginHost::DiscoverManifests(const fs::path &plugin
 
 auto PluginHost::LoadNativePlugin(const fs::path &lib_path, std::uint32_t allowed_capabilities)
     -> std::expected<PluginManifest, PluginError> {
+    auto record_failure = [&](const std::string &reason) {
+        std::erase_if(m_failed_loads,
+                      [&](const FailedPluginLoad &f) { return f.m_entry_path == lib_path; });
+        const std::string stem = lib_path.stem().string();
+        m_failed_loads.push_back(FailedPluginLoad{
+            .m_id = stem,
+            .m_display_name = stem,
+            .m_entry_path = lib_path,
+            .m_reason = reason,
+        });
+        if (m_logs.size() >= 256U) {
+            m_logs.erase(m_logs.begin());
+        }
+        m_logs.push_back(PluginLogEntry{2U, "[failed] " + stem + ": " + reason});
+    };
+
     void *handle = nullptr;
     void *raw_init = nullptr;
     void *raw_shutdown = nullptr;
@@ -203,6 +219,7 @@ auto PluginHost::LoadNativePlugin(const fs::path &lib_path, std::uint32_t allowe
 #ifdef _WIN32
     HMODULE mod = LoadLibraryW(lib_path.c_str());
     if (mod == nullptr) {
+        record_failure("Could not load DLL (Win32 error " + std::to_string(GetLastError()) + ")");
         return std::unexpected(PluginError::LIBRARY_NOT_FOUND);
     }
     handle = static_cast<void *>(mod);
@@ -211,6 +228,8 @@ auto PluginHost::LoadNativePlugin(const fs::path &lib_path, std::uint32_t allowe
 #else
     handle = dlopen(lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (handle == nullptr) {
+        const char *err = dlerror();
+        record_failure(err != nullptr ? std::string(err) : "Could not open shared library");
         return std::unexpected(PluginError::LIBRARY_NOT_FOUND);
     }
     raw_init = dlsym(handle, "uyawa_plugin_init");
@@ -219,6 +238,7 @@ auto PluginHost::LoadNativePlugin(const fs::path &lib_path, std::uint32_t allowe
 
     if (raw_init == nullptr) {
         close_plugin_lib(handle);
+        record_failure("Missing required entry symbol 'uyawa_plugin_init'");
         return std::unexpected(PluginError::SYMBOL_NOT_FOUND);
     }
 
@@ -245,6 +265,7 @@ auto PluginHost::LoadNativePlugin(const fs::path &lib_path, std::uint32_t allowe
     if (rc != 0) {
         m_commands.resize(cmd_mark);
         close_plugin_lib(handle);
+        record_failure("Plugin init returned error code " + std::to_string(rc));
         return std::unexpected(PluginError::INIT_FAILED);
     }
 
@@ -255,6 +276,8 @@ auto PluginHost::LoadNativePlugin(const fs::path &lib_path, std::uint32_t allowe
             shutdown_fn();
         }
         close_plugin_lib(handle);
+        record_failure("Incompatible plugin ABI version (" + std::to_string(desc.abi_version) +
+                       ", expected " + std::to_string(UYAWA_PLUGIN_ABI_VERSION) + ")");
         return std::unexpected(PluginError::ABI_MISMATCH);
     }
 
@@ -264,6 +287,7 @@ auto PluginHost::LoadNativePlugin(const fs::path &lib_path, std::uint32_t allowe
             shutdown_fn();
         }
         close_plugin_lib(handle);
+        record_failure("Plugin requested capabilities not permitted by host policy");
         return std::unexpected(PluginError::CAPABILITY_DENIED);
     }
 
@@ -291,9 +315,24 @@ auto PluginHost::LoadNativePlugin(const fs::path &lib_path, std::uint32_t allowe
     manifest.m_entry_path = lib_path;
     manifest.m_loaded = true;
 
+    // Enrich description from sibling plugin.json when present.
+    std::error_code jec;
+    const fs::path sibling_manifest = lib_path.parent_path() / "plugin.json";
+    if (fs::is_regular_file(sibling_manifest, jec) && !jec) {
+        if (auto parsed = uyawa::lsp::parse_json(read_file_text(sibling_manifest)); parsed) {
+            manifest.m_description = std::string(parsed->GetString("description"));
+        }
+    }
+
+    ClearFailedLoad(lib_path);
     m_native_handles.push_back(LoadedNativeHandle{pid, handle, shutdown_fn});
     m_loaded_manifests.push_back(manifest);
     return manifest;
+}
+
+void PluginHost::ClearFailedLoad(const fs::path &entry_path) {
+    std::erase_if(m_failed_loads,
+                  [&](const FailedPluginLoad &f) { return f.m_entry_path == entry_path; });
 }
 
 auto PluginHost::UnloadPlugin(std::string_view plugin_id) -> std::expected<void, PluginError> {

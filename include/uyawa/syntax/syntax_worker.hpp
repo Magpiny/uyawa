@@ -99,9 +99,24 @@ using ParseCompletedCallback = std::function<void(const ParseSnapshot &)>;
     return theme.m_ui.m_text_primary;
 }
 
+/// @brief Carry-over lexical state across line boundaries for multi-line comments/docstrings.
+enum class LineHighlightState : std::uint8_t {
+    NORMAL = 0,
+    BLOCK_COMMENT_C = 1,       // /* ... */ and /** ... */
+    BLOCK_COMMENT_HTML = 2,    // <!-- ... -->
+    PYTHON_TRIPLE_DOUBLE = 3,  // """ ... """
+    PYTHON_TRIPLE_SINGLE = 4,  // ''' ... '''
+};
+
 /// @brief Fast viewport line highlighter guaranteeing instant syntax colors before/without grammar.
-[[nodiscard]] std::vector<HighlightSpan> highlight_line_fast(std::string_view line_utf8,
-                                                             LanguageId lang);
+[[nodiscard]] std::vector<HighlightSpan> highlight_line_fast(
+    std::string_view line_utf8, LanguageId lang,
+    LineHighlightState entry_state = LineHighlightState::NORMAL,
+    LineHighlightState *out_exit_state = nullptr);
+
+/// @brief Advances carry-over multi-line comment state across one line.
+[[nodiscard]] LineHighlightState advance_line_highlight_state(
+    std::string_view line_utf8, LanguageId lang, LineHighlightState entry_state) noexcept;
 
 /// @brief Expands a byte selection outward to the smallest enclosing Tree-sitter AST node.
 [[nodiscard]] uyawa::core::ByteRange expand_selection_ast(const TSTree *tree,

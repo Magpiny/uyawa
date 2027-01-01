@@ -75,7 +75,7 @@ UYAWA_PLUGIN_EXPORT int uyawa_plugin_init(const UyawaHostApi *host,
         UYAWA_CAP_READ_BUFFER | UYAWA_CAP_REGISTER_COMMAND | UYAWA_CAP_DIAGNOSTICS;
     out_desc->plugin_id = "dev.magpiny.uyawa.todo_scanner";
     out_desc->display_name = "TODO & FIXME Scanner";
-    out_desc->semver = "1.0.0";
+    out_desc->semver = "1.0.5";
 
     if (host->register_command != NULL) {
         (void)host->register_command("todo_scanner.scan", NULL, on_scan_todos);

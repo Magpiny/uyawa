@@ -139,3 +139,30 @@ TEST_CASE("Frozen C-ABI plugin header exposes stable v1 contract", "[plugin][abi
     CHECK(desc.abi_version == 1U);
     CHECK((desc.capabilities & UYAWA_CAP_READ_BUFFER) != 0U);
 }
+
+TEST_CASE("Git porcelain parser summarizes branch, dirty counts, and ahead/behind",
+          "[git][status]") {
+    const auto clean = uyawa::services::parse_git_status_porcelain("## main...origin/main\n");
+    CHECK(clean.m_is_repo);
+    CHECK(clean.m_branch == "main");
+    CHECK(clean.IsClean());
+    CHECK(clean.m_ahead == 0U);
+    CHECK(clean.m_behind == 0U);
+
+    const auto dirty = uyawa::services::parse_git_status_porcelain(
+        "## feature/ui...origin/feature/ui [ahead 3, behind 1]\n"
+        " M src/ui/status_bar.cpp\n"
+        "MM include/uyawa/ui/status_bar.hpp\n"
+        "A  src/new_file.cpp\n"
+        "?? scratch.txt\n"
+        " D old_file.cpp\n"
+        "!! ignored.log\n");
+    CHECK(dirty.m_is_repo);
+    CHECK(dirty.m_branch == "feature/ui");
+    CHECK_FALSE(dirty.IsClean());
+    CHECK(dirty.m_modified == 2U);
+    CHECK(dirty.m_added == 2U);
+    CHECK(dirty.m_deleted == 1U);
+    CHECK(dirty.m_ahead == 3U);
+    CHECK(dirty.m_behind == 1U);
+}

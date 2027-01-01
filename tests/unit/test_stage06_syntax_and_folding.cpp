@@ -126,6 +126,41 @@ TEST_CASE("Tree-sitter SyntaxWorker runs incremental jthread parses and AST sele
     CHECK_FALSE(worker.LatestSnapshot().m_diagnostics.empty());
 }
 
+TEST_CASE("Multi-line block comments stay colored as COMMENT across lines", "[stage06][syntax]") {
+    using uyawa::syntax::advance_line_highlight_state;
+    using uyawa::syntax::highlight_line_fast;
+    using uyawa::syntax::LanguageId;
+    using uyawa::syntax::LineHighlightState;
+    using uyawa::syntax::SyntaxTokenKind;
+
+    LineHighlightState st = LineHighlightState::NORMAL;
+    const auto s0 = highlight_line_fast("/**", LanguageId::JAVASCRIPT, st, &st);
+    REQUIRE(st == LineHighlightState::BLOCK_COMMENT_C);
+    REQUIRE(s0.size() == 1U);
+    CHECK(s0[0].m_kind == SyntaxTokenKind::COMMENT);
+
+    const auto s1 = highlight_line_fast("Canvas: An alternative way of \"2d\" for OpenGL interface",
+                                        LanguageId::JAVASCRIPT, st, &st);
+    REQUIRE(st == LineHighlightState::BLOCK_COMMENT_C);
+    REQUIRE(s1.size() == 1U);
+    CHECK(s1[0].m_kind == SyntaxTokenKind::COMMENT);
+
+    const auto s2 = highlight_line_fast("*/ let x = 1;", LanguageId::JAVASCRIPT, st, &st);
+    REQUIRE(st == LineHighlightState::NORMAL);
+    REQUIRE(s2.size() >= 2U);
+    CHECK(s2[0].m_kind == SyntaxTokenKind::COMMENT);
+    CHECK(s2[1].m_kind == SyntaxTokenKind::KEYWORD);
+
+    // Verify fast state-only scanner matches highlight_line_fast.
+    auto fast_st = LineHighlightState::NORMAL;
+    fast_st = advance_line_highlight_state("/*", LanguageId::JAVASCRIPT, fast_st);
+    CHECK(fast_st == LineHighlightState::BLOCK_COMMENT_C);
+    fast_st = advance_line_highlight_state("Paths are not values", LanguageId::JAVASCRIPT, fast_st);
+    CHECK(fast_st == LineHighlightState::BLOCK_COMMENT_C);
+    fast_st = advance_line_highlight_state("*/", LanguageId::JAVASCRIPT, fast_st);
+    CHECK(fast_st == LineHighlightState::NORMAL);
+}
+
 TEST_CASE("QueryHighlighter compiles assets/queries/c/highlights.scm and extracts AST spans",
           "[stage06][syntax][queries]") {
     uyawa::syntax::QueryHighlighter qh;

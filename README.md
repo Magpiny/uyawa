@@ -1,6 +1,6 @@
 <div align="center">
   <img src="assets/icons/uyawa.png" alt="Uyawa Icon" width="104" height="104" />
-  <h1>Uyawa <code>v1.0.3</code></h1>
+  <h1>Uyawa <code>v1.0.5</code></h1>
   <p><strong>A fast, lightweight text and code editor that stays out of your way.</strong></p>
   <p>Built to open instantly, use minimal memory, and feel smooth on both modern desktops and older laptops — on Linux and Windows.</p>
   <p>
@@ -32,12 +32,12 @@
 - **Everything You Need, Built In**:
   - Live **Integrated Terminal** with side-by-side **Split Terminal** (`Ctrl+\`` / `Ctrl+Shift+5`)
   - Built-in **C++ & Rust Debugger Panel** (`F5`, GDB / LLDB / `rust-gdb` / `rust-lldb`)
-  - GitHub-style **Split Diff** (`Ctrl+Shift+D`), **`+`/`~`/`-` Git Gutter Signs**, and **Inline Git Blame**
+  - Live **Git Status** (`+N ~N -N ↑N ↓M`), GitHub-style **Split Diff** (`Ctrl+Shift+D`), **`+`/`~`/`-` Git Gutter Signs**, and **Inline Git Blame**
   - **Live Markdown Preview** (`Ctrl+Shift+M`) with HTML, images, links, and LaTeX math
-  - Optional **Vim Mode**, **1:1 Synced Minimap**, **Tagbar Outline** (`Alt+O`), and **Multi-Cursor Editing** (`Ctrl+D` / `Alt+Click`)
-- **Smart Code Intelligence**: Built-in highlighting and LSP support for C/C++, Rust, Python, JavaScript/TypeScript, HTML, CSS3, Qt/QML, Go, SQL, Elixir, Kotlin, and more — with inline virtual-text diagnostics, `F12` Go-to-Definition, `Ctrl+K` Hover, and `Ctrl+Space` Autocomplete.
-- **10 Handcrafted Themes & 7 Languages**: Switch between 10 Dark & Light **Tulivu** themes (`F8`) and 7 UI languages (**English, Arabic, Hindi, Swahili, French, Portuguese, Russian**) right from **Settings → Language**.
-- **Extensible**: Ships with 5 working native plugins in [`plugins/`](plugins/) (including WakaTime).
+  - Optional **Vim Mode**, **1:1 Synced Minimap**, **Tagbar Outline** (`Alt+O`), **Multi-Line `Tab`/`Shift+Tab`**, smart `{}` expansion, and **Multi-Cursor Editing** (`Ctrl+D` / `Alt+Click`)
+- **Smart Code Intelligence**: Built-in highlighting and smart multi-location LSP auto-discovery for C/C++, Rust, Python, JavaScript/TypeScript, HTML, CSS3, Qt/QML, Go, SQL, Elixir, Kotlin, and more — with a master–detail Language Servers manager, muted-grey inline diagnostics, `F12` Go-to-Definition, `Ctrl+K` Hover, and `Ctrl+Space` Autocomplete.
+- **10 WCAG-Verified Themes & 7 Languages**: Switch between 10 Dark & Light **Tulivu** themes on the fly via the status-bar **Theme Switcher Popup** (or `F8`) and choose from 7 UI languages (**English, Arabic, Hindi, Swahili, French, Portuguese, Russian**).
+- **Extensible & Safe**: Ships with 5 working native plugins in [`plugins/`](plugins/) (including WakaTime), a master–detail Plugins manager, and `--safe-mode` startup.
 
 ---
 
@@ -54,9 +54,10 @@ ctest --test-dir build/linux-x64-release --output-on-failure
 # Open a project folder directly (skips welcome screen)
 ./build/linux-x64-release/uyawa /path/to/your/project
 
-# Jump straight to a line & column, or force CPU rendering
+# Jump straight to a line & column, force CPU rendering, or launch without plugins
 ./build/linux-x64-release/uyawa src/main.cpp:42:10
 ./build/linux-x64-release/uyawa --software
+./build/linux-x64-release/uyawa --safe-mode
 ```
 
 ---

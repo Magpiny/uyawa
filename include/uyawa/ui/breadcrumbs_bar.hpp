@@ -33,7 +33,8 @@ class BreadcrumbsBar final : public wxWindow {
 
     void SetActivePath(const std::filesystem::path &workspace_root,
                        const std::filesystem::path &file_path, std::string fallback_label = {});
-    void ShowToast(std::string message, int duration_ms = 2400);
+    void ShowToast(std::string message, int duration_ms = 2400,
+                   std::function<void()> on_click = {});
     void ApplyTheme();
     void SetUiScale(float scale);
     [[nodiscard]] int ScaledHeightPx() const;
@@ -48,8 +49,11 @@ class BreadcrumbsBar final : public wxWindow {
     std::vector<std::string> m_segments;
     std::string m_display_rel_path;
     std::string m_toast_message;
+    std::function<void()> m_on_toast_click;
+    wxRect m_toast_rect{};
     wxTimer m_toast_timer;
     float m_ui_scale{1.0F};
+    bool m_hovered{false};
 };
 
 }  // namespace uyawa::ui

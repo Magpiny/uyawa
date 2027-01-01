@@ -1,6 +1,6 @@
 // /////////////////////////////////////////////////////////////////////////////
 // Name:        src/main.cpp
-// Purpose:     Uyawa v1.0.3 application entry point & CLI file launcher
+// Purpose:     Uyawa v1.0.5 application entry point & CLI file launcher
 // Author:      Wanjare <wanjare@magpiny.dev>
 // Created:     2026-12-21
 // Copyright:   (c) 2026 Magpiny. All rights reserved.
@@ -79,7 +79,7 @@ bool UyawaApp::OnInit() {
 
     const auto cli = uyawa::platform::parse_cli_args(arg_views);
     if (cli.m_show_version) {
-        std::puts("uyawa 1.0.3 (ISO C++23 · MDL v2.0 · wxWidgets 3.4)");
+        std::puts("uyawa 1.0.5 (ISO C++23 · MDL v2.0 · wxWidgets 3.4)");
         m_exit_immediately = true;
         return true;
     }
@@ -88,6 +88,7 @@ bool UyawaApp::OnInit() {
         std::puts(
             "Usage: uyawa [options] [file[:line[:col]] ...]\n"
             "  --software       Force SIMD CPU compositor\n"
+            "  --safe-mode      Start without loading native plugins\n"
             "  --new-window     Open a new workspace window\n"
             "  --diff A B       Compare two files\n"
             "  --wait           Wait for window close before returning\n"
@@ -101,7 +102,7 @@ bool UyawaApp::OnInit() {
 #endif
     wxInitAllImageHandlers();
 
-    auto *frame = new MainFrame("Uyawa 1.0.3", cli.m_force_software);
+    auto *frame = new MainFrame("Uyawa 1.0.5", cli.m_force_software, cli.m_safe_mode);
     if (cli.m_diff_pair.has_value()) {
         frame->OpenDiffFiles(cli.m_diff_pair->first, cli.m_diff_pair->second);
     } else if (!cli.m_targets.empty()) {

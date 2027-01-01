@@ -75,6 +75,8 @@ CliOptions parse_cli_args(std::span<const std::string_view> args) {
         const std::string_view a = args[i];
         if (a == "--software") {
             opts.m_force_software = true;
+        } else if (a == "--safe-mode" || a == "--no-plugins") {
+            opts.m_safe_mode = true;
         } else if (a == "--new-window" || a == "-n") {
             opts.m_new_window = true;
         } else if (a == "--wait" || a == "-w") {

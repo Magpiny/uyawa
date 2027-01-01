@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <expected>
 #include <filesystem>
 #include <functional>
@@ -75,6 +76,12 @@ class LspClient {
     void CancelRequest(std::int64_t request_id);
 
     [[nodiscard]] bool IsInitialized() const noexcept { return m_initialized.load(); }
+    [[nodiscard]] bool IsRunning() const noexcept { return m_process.IsRunning(); }
+    [[nodiscard]] bool HasFailed() const noexcept { return m_failed.load(); }
+    [[nodiscard]] std::uint64_t Pid() const noexcept { return m_process.ProcessId(); }
+    [[nodiscard]] std::string ServerVersion() const;
+    [[nodiscard]] std::string LastError() const;
+    [[nodiscard]] std::vector<std::string> RecentLogs() const;
 
    private:
     using RawResponseHandler = std::function<void(const JsonValue &)>;
@@ -83,6 +90,8 @@ class LspClient {
                                            RawResponseHandler handler);
     void SendNotification(std::string_view method, JsonValue params);
     void ReaderLoop(std::stop_token stop);
+    void StderrLoop(std::stop_token stop);
+    void AppendLog(std::string line);
     void HandleMessage(const JsonValue &msg);
     void HandlePublishDiagnostics(const JsonValue &params);
 
@@ -92,10 +101,17 @@ class LspClient {
     uyawa::platform::ChildProcess m_process;
     std::mutex m_write_mutex;
     std::mutex m_pending_mutex;
+    mutable std::mutex m_meta_mutex;
     std::unordered_map<std::int64_t, RawResponseHandler> m_pending_requests;
+    std::deque<std::string> m_log_lines;
+    std::string m_server_version;
+    std::string m_last_error;
     std::atomic<std::int64_t> m_next_id{1};
     std::atomic<bool> m_initialized{false};
+    std::atomic<bool> m_failed{false};
+    std::atomic<bool> m_shutting_down{false};
     std::jthread m_reader_thread;
+    std::jthread m_stderr_thread;
 };
 
 }  // namespace uyawa::lsp

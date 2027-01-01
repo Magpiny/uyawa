@@ -85,6 +85,7 @@ class EditorCanvas final : public wxWindow {
 
     void Refresh(bool eraseBackground = true, const wxRect *rect = nullptr) override;
     void SetFocus() override;
+    void OnHostShown();
 
     void ApplyTheme();
     void ApplyConfig(const EditorCanvasConfig &config);
@@ -122,6 +123,7 @@ class EditorCanvas final : public wxWindow {
     void MoveLineUp();
     void MoveLineDown();
     void GoToLineColumn(std::uint32_t one_based_line, std::uint32_t one_based_col = 1U);
+    bool GoToNextDiagnostic();
 
     // Stage 1.7: Live Git gutter baseline & interactive code folding
     void SetDiffBaseText(std::string_view base_utf8, bool is_git_head = false);
@@ -228,6 +230,7 @@ class EditorCanvas final : public wxWindow {
 #endif
     std::unique_ptr<uyawa::render::OpenGL33Backend> m_gl_backend;
     bool m_gpu_init_attempted{false};
+    std::uint8_t m_gpu_init_retries{0};
     bool m_gpu_active{false};
     std::string m_gpu_renderer_name;
     ImeBridge m_ime;
@@ -248,6 +251,14 @@ class EditorCanvas final : public wxWindow {
     std::jthread m_blame_thread;
     std::uint32_t m_blame_row{UINT32_MAX};
     std::string m_blame_text;
+    std::string m_blame_full_text;
+    struct GhostHoverSpan {
+        wxRect m_rect;
+        std::string m_tooltip;
+        bool m_truncated{false};
+    };
+    std::vector<GhostHoverSpan> m_ghost_hover_spans;
+    std::string m_hover_ghost_echo;
     int m_scrollbar_grab_offset{0};
     int m_hscrollbar_grab_offset{0};
     uyawa::core::ByteOffset m_drag_anchor{0};
@@ -274,6 +285,9 @@ class EditorCanvas final : public wxWindow {
     std::vector<MinimapSample> m_minimap_cache;
     std::uint64_t m_minimap_cache_version{UINT64_MAX};
     std::size_t m_minimap_cache_rows{0};
+    std::vector<uyawa::syntax::LineHighlightState> m_line_hl_states;
+    std::uint64_t m_line_hl_version{UINT64_MAX};
+    uyawa::syntax::LanguageId m_line_hl_language{uyawa::syntax::LanguageId::PLAIN_TEXT};
     std::shared_ptr<std::atomic<bool>> m_alive{std::make_shared<std::atomic<bool>>(true)};
 };
 

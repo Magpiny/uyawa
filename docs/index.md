@@ -1,7 +1,7 @@
 <div class="uyawa-hero">
   <img src="assets/uyawa.png" alt="Uyawa App Icon" class="uyawa-hero__icon" />
   <h1 class="uyawa-hero__title">Uyawa</h1>
-  <p class="uyawa-hero__version">Version 1.0.3 · Linux &amp; Windows</p>
+  <p class="uyawa-hero__version">Version 1.0.5 · Linux &amp; Windows</p>
   <p class="uyawa-hero__tagline">
     A fast, lightweight text and code editor that opens instantly, stays light on memory,
     and runs smoothly on both modern GPUs and older CPU-only machines.
@@ -28,24 +28,24 @@ Whether you are opening a single config file, jumping into a multi-million-line 
     <p>Piece-tree rope buffer, multi-cursor editing, code folding, Vim motions, and a 1:1 synchronized minimap that stay responsive even on 1M+ line files.</p>
   </div>
   <div class="uyawa-card">
-    <h3>GPU + SIMD CPU Rendering</h3>
-    <p>Draws crisp HarfBuzz-shaped text and ligatures via OpenGL 3.3 / Direct3D 11, with an automatic AVX2 / SSE2 / NEON software fallback for legacy hardware.</p>
+    <h3>GPU + Zero-Copy SIMD Rendering</h3>
+    <p>Draws crisp HarfBuzz-shaped text and ligatures via OpenGL 3.3 / Direct3D 11, with a zero-copy Cairo + AVX2/SSE2/NEON compositor for instant Wayland tab switching and legacy hardware.</p>
   </div>
   <div class="uyawa-card">
     <h3>Live Code Intelligence</h3>
-    <p>Tree-sitter syntax highlighting and Microsoft LSP 3.17 diagnostics, hover docs, autocomplete, and F12 navigation for C/C++, Rust, Python, JS/TS, HTML/CSS3, and Qt/QML.</p>
+    <p>Tree-sitter syntax highlighting and Microsoft LSP 3.17 with smart multi-location auto-discovery, live server management, muted-grey inline diagnostics, hover docs, autocomplete, and F12 navigation.</p>
   </div>
   <div class="uyawa-card">
     <h3>Built-In Terminal &amp; Debugger</h3>
     <p>Scrollable PTY/ConPTY split terminal, task runner, and integrated C++/Rust debugging panel (<code>gdb</code>, <code>lldb</code>, <code>rust-gdb</code>, <code>rust-lldb</code>).</p>
   </div>
   <div class="uyawa-card">
-    <h3>Git &amp; Live Markdown</h3>
-    <p>GitHub-style soft-wrapped Split Diff, <code>+</code>/<code>~</code>/<code>-</code> gutter signs, inline Git Blame, and live Markdown preview with HTML, images, links, and LaTeX math.</p>
+    <h3>Git Status, Blame &amp; Live Markdown</h3>
+    <p>Live status-bar Git repo telemetry (<code>+N ~N -N ↑N ↓M</code>), GitHub-style soft-wrapped Split Diff, <code>+</code>/<code>~</code>/<code>-</code> gutter signs, inline Git Blame, and live Markdown preview with HTML, images, links, and LaTeX math.</p>
   </div>
   <div class="uyawa-card">
     <h3>Tulivu Themes, i18n &amp; Plugins</h3>
-    <p>10 handcrafted MDL v2.0 dark &amp; light themes, 7 UI languages, and a capability-enforced C99 native plugin ABI with 5 bundled plugins.</p>
+    <p>10 WCAG-verified MDL v2.0 dark &amp; light themes with an on-the-fly status-bar theme switcher, unified master–detail Settings/LSP/Plugins dialogs, 7 UI languages, and a C99 native plugin ABI with <code>--safe-mode</code>.</p>
   </div>
 </div>
 
@@ -106,7 +106,9 @@ Uyawa is built around four engineering principles:
   - `uyawa file.cpp:128:12` — jumps straight to line 128, column 12.
   - `uyawa --diff old.cpp new.cpp` — opens a side-by-side Split Diff view.
   - `uyawa --software` — forces the SIMD CPU backend.
-- **Multi-Cursor Editing**: `Ctrl+D` selects the next occurrence; `Alt+Click` places additional cursors anywhere.
+  - `uyawa --safe-mode` (or `--no-plugins`) — launches without loading native plugins.
+- **Interactive Status Bar**: Click the **Git status badge** to open Split Diff, click **Diagnostics** to jump to the next error/warning, click **Ln/Col** for Go to Line, click **Spaces/Tabs** to cycle indentation width, click the **Language** badge for the Language Servers manager, or click the **Theme name** in the bottom-right corner for the live MDL Theme Switcher popup.
+- **Smart Editing Motions**: Multi-line `Tab` / `Shift+Tab` block indent & outdent, smart `Enter` expansion inside `{}` / `[]` / `()`, smart empty-pair `Backspace`, and `Ctrl+D` / `Alt+Click` multi-cursor editing.
 - **Dockable `wxAUI` Workspace**: Dock, resize, or toggle the full-height Explorer (`Ctrl+B`), right-hand Tagbar Outline (`Alt+O`), Integrated Terminal (`Ctrl+\`` / `Ctrl+Shift+5` split), Workspace Search (`Ctrl+Shift+F`), Live Markdown Preview (`Ctrl+Shift+M`), and Debug Panel (`F5`).
 
 ---
@@ -131,7 +133,8 @@ Uyawa includes built-in highlighting, Tree-sitter queries (`assets/queries/`), b
 
 ## Vim Mode, Minimap, Git & Debugging
 
+- **Unified MDL v2.0 Dialogs**: **Language Servers**, **Plugins**, and **Settings** share a consistent master–detail layout with instant-apply controls, live theme preview, searchable rows, custom binary paths, inline server/plugin log inspection, and full dark & light theme parity.
 - **Vim Mode**: Enable via **View → Vim Mode**. Supports `NORMAL`, `INSERT`, and `VISUAL` states with block caret, status bar indicator, and core motions (`h/j/k/l`, `w/b`, `0/^/$`, `gg/G`, `i/a/I/A/o/O`, `v`, `x`, `dd`, `yy`, `p`, `u`, `Ctrl+R`, `Esc`).
-- **Inline Virtual-Text Diagnostics**: Errors (`●`), Warnings (`▲`), and Info (`◆`) appear cleanly to the right of each affected line without obstructing popups. Toggle via **View → Inline Diagnostics**.
-- **Git Signs & Blame**: `+` (added), `~` (modified), and `-` (deleted) signs appear on the left of line numbers; active-line Git Blame appears as ghost text (toggle via **View → Inline Git Blame**).
+- **Muted-Grey Inline Virtual-Text Diagnostics**: Errors (`●`), Warnings (`▲`), and Info (`◆`) appear behind a subtle vertical hairline to the right of each line in neutral slate-grey (never confused for code and never covered by blocking popups). Truncated messages echo quietly along the bottom margin on hover. Toggle via **View → Inline Diagnostics**.
+- **Live Git Status, Signs & Blame**: The status bar displays live branch & working-tree counts (`git:main ✓` or `git:main +2 ~4 -1 ↑1`) for Git repositories; `+` (added), `~` (modified), and `-` (deleted) signs appear beside line numbers; active-line Git Blame appears as cleanly ellipsized muted-grey ghost text.
 - **C++/Rust Debugger (`F5` or Status Bar Bug Icon)**: Launches an interactive `gdb`, `lldb`, `rust-gdb`, or `rust-lldb` session directly inside Uyawa with toolbar controls (`Start`, `Run`, `Cont`, `Next`, `Step`, `BT`, `Stop`) and raw command input.

@@ -431,29 +431,159 @@ void highlight_markdown_line(std::string_view line, std::vector<HighlightSpan> &
 
 }  // namespace
 
-std::vector<HighlightSpan> highlight_line_fast(std::string_view line_utf8, LanguageId lang) {
+[[nodiscard]] bool lang_supports_c_block_comments(LanguageId lang) noexcept {
+    switch (lang) {
+        case LanguageId::C:
+        case LanguageId::CPP:
+        case LanguageId::RUST:
+        case LanguageId::JAVASCRIPT:
+        case LanguageId::TYPESCRIPT:
+        case LanguageId::GO:
+        case LanguageId::KOTLIN:
+        case LanguageId::QML:
+        case LanguageId::CSS:
+        case LanguageId::SQL:
+            return true;
+        default:
+            return false;
+    }
+}
+
+std::vector<HighlightSpan> highlight_line_fast(std::string_view line_utf8, LanguageId lang,
+                                               LineHighlightState entry_state,
+                                               LineHighlightState *out_exit_state) {
+    LineHighlightState state = entry_state;
+    auto finish = [&](std::vector<HighlightSpan> &&spans) -> std::vector<HighlightSpan> {
+        if (out_exit_state != nullptr) {
+            *out_exit_state = state;
+        }
+        return std::move(spans);
+    };
+
     std::vector<HighlightSpan> spans;
     if (line_utf8.empty() || lang == LanguageId::PLAIN_TEXT) {
-        return spans;
-    }
-    if (lang == LanguageId::HTML) {
-        highlight_html_line(line_utf8, spans);
-        return spans;
-    }
-    if (lang == LanguageId::CSS) {
-        highlight_css_line(line_utf8, spans);
-        return spans;
-    }
-    if (lang == LanguageId::MARKDOWN) {
-        highlight_markdown_line(line_utf8, spans);
-        return spans;
+        return finish(std::move(spans));
     }
 
     const std::size_t n = line_utf8.size();
+
+    if (lang == LanguageId::HTML) {
+        std::size_t pos = 0U;
+        if (state == LineHighlightState::BLOCK_COMMENT_HTML) {
+            const auto close = line_utf8.find("-->");
+            if (close == std::string_view::npos) {
+                spans.push_back(
+                    HighlightSpan{0U, static_cast<std::uint32_t>(n), SyntaxTokenKind::COMMENT});
+                return finish(std::move(spans));
+            }
+            spans.push_back(HighlightSpan{0U, static_cast<std::uint32_t>(close + 3U),
+                                          SyntaxTokenKind::COMMENT});
+            pos = close + 3U;
+            state = LineHighlightState::NORMAL;
+        }
+        // Check if the remainder opens an unclosed <!-- comment.
+        const std::string_view rem = line_utf8.substr(pos);
+        const auto open = rem.find("<!--");
+        if (open != std::string_view::npos &&
+            rem.find("-->", open + 4U) == std::string_view::npos) {
+            std::vector<HighlightSpan> before;
+            highlight_html_line(rem.substr(0U, open), before);
+            for (auto &sp : before) {
+                sp.m_start_byte += static_cast<std::uint32_t>(pos);
+                sp.m_end_byte += static_cast<std::uint32_t>(pos);
+                spans.push_back(sp);
+            }
+            spans.push_back(HighlightSpan{static_cast<std::uint32_t>(pos + open),
+                                          static_cast<std::uint32_t>(n), SyntaxTokenKind::COMMENT});
+            state = LineHighlightState::BLOCK_COMMENT_HTML;
+            return finish(std::move(spans));
+        }
+        std::vector<HighlightSpan> sub;
+        highlight_html_line(rem, sub);
+        for (auto &sp : sub) {
+            sp.m_start_byte += static_cast<std::uint32_t>(pos);
+            sp.m_end_byte += static_cast<std::uint32_t>(pos);
+            spans.push_back(sp);
+        }
+        return finish(std::move(spans));
+    }
+
+    if (lang == LanguageId::CSS) {
+        std::size_t pos = 0U;
+        if (state == LineHighlightState::BLOCK_COMMENT_C) {
+            const auto close = line_utf8.find("*/");
+            if (close == std::string_view::npos) {
+                spans.push_back(
+                    HighlightSpan{0U, static_cast<std::uint32_t>(n), SyntaxTokenKind::COMMENT});
+                return finish(std::move(spans));
+            }
+            spans.push_back(HighlightSpan{0U, static_cast<std::uint32_t>(close + 2U),
+                                          SyntaxTokenKind::COMMENT});
+            pos = close + 2U;
+            state = LineHighlightState::NORMAL;
+        }
+        const std::string_view rem = line_utf8.substr(pos);
+        const auto open = rem.find("/*");
+        if (open != std::string_view::npos && rem.find("*/", open + 2U) == std::string_view::npos) {
+            std::vector<HighlightSpan> before;
+            highlight_css_line(rem.substr(0U, open), before);
+            for (auto &sp : before) {
+                sp.m_start_byte += static_cast<std::uint32_t>(pos);
+                sp.m_end_byte += static_cast<std::uint32_t>(pos);
+                spans.push_back(sp);
+            }
+            spans.push_back(HighlightSpan{static_cast<std::uint32_t>(pos + open),
+                                          static_cast<std::uint32_t>(n), SyntaxTokenKind::COMMENT});
+            state = LineHighlightState::BLOCK_COMMENT_C;
+            return finish(std::move(spans));
+        }
+        std::vector<HighlightSpan> sub;
+        highlight_css_line(rem, sub);
+        for (auto &sp : sub) {
+            sp.m_start_byte += static_cast<std::uint32_t>(pos);
+            sp.m_end_byte += static_cast<std::uint32_t>(pos);
+            spans.push_back(sp);
+        }
+        return finish(std::move(spans));
+    }
+
+    if (lang == LanguageId::MARKDOWN) {
+        highlight_markdown_line(line_utf8, spans);
+        return finish(std::move(spans));
+    }
+
     std::size_t i = 0U;
 
+    // Handle active multi-line comment / Python docstring carried over from previous line.
+    if (state == LineHighlightState::BLOCK_COMMENT_C) {
+        const auto close = line_utf8.find("*/");
+        if (close == std::string_view::npos) {
+            spans.push_back(
+                HighlightSpan{0U, static_cast<std::uint32_t>(n), SyntaxTokenKind::COMMENT});
+            return finish(std::move(spans));
+        }
+        spans.push_back(
+            HighlightSpan{0U, static_cast<std::uint32_t>(close + 2U), SyntaxTokenKind::COMMENT});
+        i = close + 2U;
+        state = LineHighlightState::NORMAL;
+    } else if (state == LineHighlightState::PYTHON_TRIPLE_DOUBLE ||
+               state == LineHighlightState::PYTHON_TRIPLE_SINGLE) {
+        const std::string_view delim =
+            (state == LineHighlightState::PYTHON_TRIPLE_DOUBLE) ? "\"\"\"" : "'''";
+        const auto close = line_utf8.find(delim);
+        if (close == std::string_view::npos) {
+            spans.push_back(
+                HighlightSpan{0U, static_cast<std::uint32_t>(n), SyntaxTokenKind::COMMENT});
+            return finish(std::move(spans));
+        }
+        spans.push_back(
+            HighlightSpan{0U, static_cast<std::uint32_t>(close + 3U), SyntaxTokenKind::COMMENT});
+        i = close + 3U;
+        state = LineHighlightState::NORMAL;
+    }
+
     // Preprocessor / macro line (#include, #pragma, #define) for C/C++
-    if (lang == LanguageId::C || lang == LanguageId::CPP) {
+    if (i == 0U && (lang == LanguageId::C || lang == LanguageId::CPP)) {
         std::size_t ws = 0U;
         while (ws < n && (line_utf8[ws] == ' ' || line_utf8[ws] == '\t')) {
             ++ws;
@@ -469,13 +599,55 @@ std::vector<HighlightSpan> highlight_line_fast(std::string_view line_utf8, Langu
         }
     }
 
+    const bool c_block_comments = lang_supports_c_block_comments(lang);
+
     while (i < n) {
         const char ch = line_utf8[i];
 
-        // Line comments: // (C/C++/Rust/JS/TS) or # (Python/Bash/CMake)
+        // Multi-line C-style block comments: /* ... */ and /** ... */
+        if (c_block_comments && ch == '/' && i + 1U < n && line_utf8[i + 1U] == '*') {
+            const auto close = line_utf8.find("*/", i + 2U);
+            if (close == std::string_view::npos) {
+                spans.push_back(HighlightSpan{static_cast<std::uint32_t>(i),
+                                              static_cast<std::uint32_t>(n),
+                                              SyntaxTokenKind::COMMENT});
+                state = LineHighlightState::BLOCK_COMMENT_C;
+                break;
+            }
+            spans.push_back(HighlightSpan{static_cast<std::uint32_t>(i),
+                                          static_cast<std::uint32_t>(close + 2U),
+                                          SyntaxTokenKind::COMMENT});
+            i = close + 2U;
+            continue;
+        }
+
+        // Python triple-quoted docstrings/comments: """ ... """ or ''' ... '''
+        if (lang == LanguageId::PYTHON && i + 2U < n &&
+            ((ch == '"' && line_utf8[i + 1U] == '"' && line_utf8[i + 2U] == '"') ||
+             (ch == '\'' && line_utf8[i + 1U] == '\'' && line_utf8[i + 2U] == '\''))) {
+            const std::string_view delim = (ch == '"') ? "\"\"\"" : "'''";
+            const auto close = line_utf8.find(delim, i + 3U);
+            if (close == std::string_view::npos) {
+                spans.push_back(HighlightSpan{static_cast<std::uint32_t>(i),
+                                              static_cast<std::uint32_t>(n),
+                                              SyntaxTokenKind::COMMENT});
+                state = (ch == '"') ? LineHighlightState::PYTHON_TRIPLE_DOUBLE
+                                    : LineHighlightState::PYTHON_TRIPLE_SINGLE;
+                break;
+            }
+            spans.push_back(HighlightSpan{static_cast<std::uint32_t>(i),
+                                          static_cast<std::uint32_t>(close + 3U),
+                                          SyntaxTokenKind::COMMENT});
+            i = close + 3U;
+            continue;
+        }
+
+        // Line comments: // (C/C++/Rust/JS/TS), -- (SQL), or # (Python/Bash/CMake/Elixir/R)
         if ((ch == '/' && i + 1U < n && line_utf8[i + 1U] == '/') ||
-            (ch == '#' && (lang == LanguageId::PYTHON || lang == LanguageId::BASH ||
-                           lang == LanguageId::CMAKE))) {
+            (ch == '-' && i + 1U < n && line_utf8[i + 1U] == '-' && lang == LanguageId::SQL) ||
+            (ch == '#' &&
+             (lang == LanguageId::PYTHON || lang == LanguageId::BASH || lang == LanguageId::CMAKE ||
+              lang == LanguageId::ELIXIR || lang == LanguageId::R))) {
             spans.push_back(HighlightSpan{static_cast<std::uint32_t>(i),
                                           static_cast<std::uint32_t>(n), SyntaxTokenKind::COMMENT});
             break;
@@ -543,7 +715,108 @@ std::vector<HighlightSpan> highlight_line_fast(std::string_view line_utf8, Langu
 
         ++i;
     }
-    return spans;
+    return finish(std::move(spans));
+}
+
+LineHighlightState advance_line_highlight_state(std::string_view line_utf8, LanguageId lang,
+                                                LineHighlightState entry_state) noexcept {
+    if (line_utf8.empty() || lang == LanguageId::PLAIN_TEXT || lang == LanguageId::MARKDOWN) {
+        return entry_state;
+    }
+    const std::size_t n = line_utf8.size();
+    LineHighlightState state = entry_state;
+    std::size_t i = 0U;
+
+    if (lang == LanguageId::HTML) {
+        while (i < n) {
+            if (state == LineHighlightState::BLOCK_COMMENT_HTML) {
+                const auto close = line_utf8.find("-->", i);
+                if (close == std::string_view::npos) {
+                    return LineHighlightState::BLOCK_COMMENT_HTML;
+                }
+                state = LineHighlightState::NORMAL;
+                i = close + 3U;
+            } else {
+                const auto open = line_utf8.find("<!--", i);
+                if (open == std::string_view::npos) {
+                    return LineHighlightState::NORMAL;
+                }
+                state = LineHighlightState::BLOCK_COMMENT_HTML;
+                i = open + 4U;
+            }
+        }
+        return state;
+    }
+
+    const bool c_block = lang_supports_c_block_comments(lang);
+    const bool py = (lang == LanguageId::PYTHON);
+    if (!c_block && !py) {
+        return LineHighlightState::NORMAL;
+    }
+
+    while (i < n) {
+        if (state == LineHighlightState::BLOCK_COMMENT_C) {
+            const auto close = line_utf8.find("*/", i);
+            if (close == std::string_view::npos) {
+                return LineHighlightState::BLOCK_COMMENT_C;
+            }
+            state = LineHighlightState::NORMAL;
+            i = close + 2U;
+            continue;
+        }
+        if (state == LineHighlightState::PYTHON_TRIPLE_DOUBLE ||
+            state == LineHighlightState::PYTHON_TRIPLE_SINGLE) {
+            const std::string_view delim =
+                (state == LineHighlightState::PYTHON_TRIPLE_DOUBLE) ? "\"\"\"" : "'''";
+            const auto close = line_utf8.find(delim, i);
+            if (close == std::string_view::npos) {
+                return state;
+            }
+            state = LineHighlightState::NORMAL;
+            i = close + 3U;
+            continue;
+        }
+
+        const char ch = line_utf8[i];
+        if (c_block && ch == '/' && i + 1U < n && line_utf8[i + 1U] == '/') {
+            return LineHighlightState::NORMAL;
+        }
+        if (py && ch == '#') {
+            return LineHighlightState::NORMAL;
+        }
+        if (c_block && ch == '/' && i + 1U < n && line_utf8[i + 1U] == '*') {
+            state = LineHighlightState::BLOCK_COMMENT_C;
+            i += 2U;
+            continue;
+        }
+        if (py && i + 2U < n &&
+            ((ch == '"' && line_utf8[i + 1U] == '"' && line_utf8[i + 2U] == '"') ||
+             (ch == '\'' && line_utf8[i + 1U] == '\'' && line_utf8[i + 2U] == '\''))) {
+            state = (ch == '"') ? LineHighlightState::PYTHON_TRIPLE_DOUBLE
+                                : LineHighlightState::PYTHON_TRIPLE_SINGLE;
+            i += 3U;
+            continue;
+        }
+        if (ch == '"' || ch == '\'' ||
+            (ch == '`' && (lang == LanguageId::JAVASCRIPT || lang == LanguageId::TYPESCRIPT))) {
+            const char q = ch;
+            ++i;
+            while (i < n) {
+                if (line_utf8[i] == '\\' && i + 1U < n) {
+                    i += 2U;
+                    continue;
+                }
+                if (line_utf8[i] == q) {
+                    ++i;
+                    break;
+                }
+                ++i;
+            }
+            continue;
+        }
+        ++i;
+    }
+    return state;
 }
 
 uyawa::core::ByteRange expand_selection_ast(const TSTree *tree,
