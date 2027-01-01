@@ -38,6 +38,11 @@ function(uyawa_add_native_plugin name source_file)
         install(TARGETS uyawa_plugin_${name} RUNTIME DESTINATION bin/plugins/${name})
         install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/${name}/plugin.json"
                 DESTINATION bin/plugins/${name})
+    elseif(UNIX AND NOT APPLE)
+        install(TARGETS uyawa_plugin_${name}
+                LIBRARY DESTINATION share/uyawa/plugins/${name})
+        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/${name}/plugin.json"
+                DESTINATION share/uyawa/plugins/${name})
     endif()
 endfunction()
 

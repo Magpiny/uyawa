@@ -1003,15 +1003,23 @@ void MainFrame::LoadInitialSettings() {
     m_font_family = def_font.m_family;
     m_font_path = def_font.m_file_path;
 
-    // Auto-discover & load bundled plugins (<exe_dir>/plugins) and user plugins
-    // (~/.config/uyawa/plugins), unless launched in --safe-mode.
+    // Auto-discover & load bundled plugins (<exe_dir>/plugins, <exe_dir>/../share/uyawa/plugins,
+    // or /usr/share/uyawa/plugins) and user plugins, unless launched in --safe-mode.
     const std::filesystem::path exe_dir =
         std::filesystem::path(wxStandardPaths::Get().GetExecutablePath().utf8_string())
             .parent_path();
-    const std::filesystem::path dev_plugins_dir = exe_dir / "plugins";
+    const std::array<std::filesystem::path, 3> candidate_bundled_dirs{{
+        exe_dir / "plugins",
+        exe_dir / ".." / "share" / "uyawa" / "plugins",
+        "/usr/share/uyawa/plugins",
+    }};
     std::error_code pec;
-    if (std::filesystem::is_directory(dev_plugins_dir, pec) && !pec) {
-        m_bundled_plugins_dir = dev_plugins_dir;
+    for (const auto &cand : candidate_bundled_dirs) {
+        if (std::filesystem::is_directory(cand, pec) && !pec) {
+            m_bundled_plugins_dir = cand;
+            break;
+        }
+        pec.clear();
     }
 
     if (!m_safe_mode) {
